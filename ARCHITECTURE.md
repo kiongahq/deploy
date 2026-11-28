@@ -40,7 +40,12 @@ and log exporter profiles.
 
 `up.py` deploys `vm/compose.yaml` (gateway and Caddy) from a non-secret deployment
 JSON (`deployment.example.json`), a config file (`config.example.json`) and secret
-files materialized outside Git. Two optional overlays add agent teams when
+files in `secrets_directory`. By default the bundled OpenBao writes those files:
+`compose.openbao.yaml` adds one OpenBao server and an OpenBao Agent, `up.py` starts
+them before the platform, removes the previous files, waits for the Agent to
+render every one, and then runs the same file checks it runs on files an operator
+delivers (`"secrets": {"provider": "files"}`). It never recreates OpenBao, which
+would seal it. Two optional overlays add agent teams when
 `deployment.json` enables them: `compose.teams.yaml` (designer runner and trace
 proxy) and `compose.sandbox.yaml` (sandbox manager). Both use internal networks, and
 Caddy stays the only public listener.
@@ -80,7 +85,14 @@ mTLS, PostgreSQL backups and Dex settings.
   `cloud-preflight.py`, `verify-production.py`: the Kubernetes path.
 - `openbao-bootstrap.sh`: initialize, unseal and configure OpenBao (KV v2, the
   credential transit key, Kubernetes auth and one policy per consumer) and seed
-  platform secrets. Idempotent; key shares stay with the operator.
+  platform secrets. Idempotent; key shares stay with the operator. `--compose`
+  targets the bundled server of a Compose or single-server install through
+  `compose exec`; there `approle` gives the OpenBao Agent a read-only role and
+  its two login files, and `tls` makes the private CA and server certificate.
+- `openbao_agent.py`: the table of secrets the Compose `secrets` profile takes
+  from OpenBao, and the writer of the Agent configuration (`vm/up.py` uses it
+  too). `config/openbao/` holds the server configuration, its entrypoint and
+  the Agent's health check.
 - `kind-ci-up.sh`, `e2e-runtime.py` and `kind/ci/`: the live-cluster lane
   (`.github/workflows/kubernetes-e2e.yml`). `support-bundle.py`: redacted
   diagnostics from a Kubernetes install.
@@ -102,7 +114,17 @@ wiring, the MLflow server, object migration and the production deploy path.
   `compose.yaml`.
 - **Secrets stay out of Git and out of plain config.** They arrive as environment
   variables or `*_FILE` files. On Kubernetes they come from OpenBao through External
-  Secrets Operator by default; every component is open source (no HashiCorp Vault).
+  Secrets Operator by default; on a single server and with the Compose `secrets`
+  profile an OpenBao Agent renders them as files. Every component is open source
+  (no HashiCorp Vault).
+- **One source per secret.** A secret OpenBao owns is refused in `.env` and the
+  shell (`public-preflight.sh`, `local-up.sh`), and the variable that carried it is
+  emptied in `compose.secrets.yaml`. A secret moves to OpenBao only when every
+  service that reads it can read a file.
+- **OpenBao is never in dev mode and never published.** Raft storage on a named
+  volume, TLS from a private CA, no host port, an internal network shared only
+  with its Agent. It starts sealed; nothing unseals it without the operator's keys
+  (the local stack keeps them in `.local-state` for convenience).
 - **One ML version set.** MLflow and scikit-learn in `mlflow/Dockerfile` match the
   pipeline runner and the Jupyter image.
 - **The stack resumes whole** after Docker or the host restarts

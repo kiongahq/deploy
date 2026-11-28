@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Deploy pinned VM images using non-secret JSON and pre-materialized secret files."""
+"""Deploy pinned VM images using non-secret JSON and secret files.
+
+The files in secrets_directory come from the bundled OpenBao by default: its Agent
+renders them, and this script waits for them. With "secrets": {"provider": "files"}
+you deliver the files yourself. Either way the same file checks decide whether the
+platform starts."""
 import argparse
 import atexit
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -53,6 +59,71 @@ SANDBOX_KEYS = {"enabled", "manager_image", "images", "git_hosts"}
 DIGEST = r"[^\s]+@sha256:[a-f0-9]{64}"
 HOST = r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?"
 ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("openbao_agent", ROOT / "scripts/openbao_agent.py")
+openbao_agent = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(openbao_agent)
+
+PROJECT = "kionga-public"  # the name in vm/compose.yaml
+SECRET_KEYS = {"provider", "openbao"}
+OPENBAO_KEYS = {"image", "state_directory", "render_interval_seconds", "wait_seconds"}
+OPENBAO_SERVICES = ("openbao", "openbao-agent")
+# Where each secret file's value lives in OpenBao, under kionga/. The field has
+# the file's name, as on Kubernetes. Reference secrets live at REFERENCE_KV_PATH.
+KV_PATHS = {"DATABASE_URL": "gateway", "OIDC_CLIENT_SECRET": "gateway", "KIONGA_CREDENTIAL_KEY": "gateway",
+            "KIONGA_INTERNAL_TOKEN": "shared", "KIONGA_DESIGNER_RUNNER_TOKEN": "agent-designer",
+            "TRACE_PROXY_PROJECT_KEY": "tracing", "TRACE_PROXY_KEYS": "tracing", "LLM_UPSTREAM_API_KEY": "tracing",
+            "KIONGA_SANDBOX_TOKEN": "sandbox"}
+REFERENCE_KV_PATH = "secret-references"
+
+
+def default_openbao_image():
+    """The pin every install shares: helm/prerequisites/versions.env."""
+    pins = dict(line.split("=", 1) for line in (ROOT / "helm/prerequisites/versions.env").read_text().splitlines()
+                if "=" in line and not line.startswith("#"))
+    return f"quay.io/openbao/openbao:{pins['OPENBAO_VERSION']}@{pins['OPENBAO_IMAGE_DIGEST']}"
+
+
+def secret_settings(data):
+    """Validated secrets block: {"provider": "files"} or the bundled OpenBao's settings."""
+    block = data.get("secrets", {})
+    if not isinstance(block, dict) or set(block) - SECRET_KEYS:
+        raise ValueError(f"secrets accepts only: {', '.join(sorted(SECRET_KEYS))}")
+    provider = block.get("provider", "openbao")
+    if provider not in ("openbao", "files"):
+        raise ValueError("secrets.provider must be openbao or files")
+    openbao = block.get("openbao", {})
+    if not isinstance(openbao, dict) or set(openbao) - OPENBAO_KEYS:
+        raise ValueError(f"secrets.openbao accepts only: {', '.join(sorted(OPENBAO_KEYS))}")
+    if provider == "files":
+        if openbao:
+            raise ValueError("secrets.openbao needs secrets.provider openbao")
+        return {"provider": "files"}
+    image = openbao.get("image", default_openbao_image())
+    if not re.fullmatch(DIGEST, str(image)):
+        raise ValueError("secrets.openbao.image must be pinned to a verified SHA256 image digest")
+    state = str(openbao.get("state_directory", "/etc/kionga/openbao"))
+    if not state.startswith("/") or any(character.isspace() for character in state):
+        raise ValueError("secrets.openbao.state_directory must be an absolute path")
+    limits = {"render_interval_seconds": (60, 86400), "wait_seconds": (120, 3600)}
+    values = {}
+    for key, (default, maximum) in limits.items():
+        value = openbao.get(key, default)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"secrets.openbao.{key} must be a whole number from 1 to {maximum}")
+        values[key] = value
+    return {"provider": "openbao", "image": image, "state_directory": state, **values}
+
+
+def secret_names(data):
+    """Every secret file this deployment needs, in the order they are checked."""
+    teams, sandbox = team_settings(data)
+    return [*REQUIRED_SECRETS, *(TEAM_SECRETS if teams else ()), *(SANDBOX_SECRETS if sandbox else ()),
+            *reference_settings(data)[0]]
+
+
+def secrets_directory(data, settings):
+    """With OpenBao the directory may not exist yet: /run is empty after a reboot."""
+    return Path(data["secrets_directory"]).resolve(strict=settings["provider"] == "files")
 
 
 def check_secret_file(directory, name):
@@ -126,7 +197,9 @@ def team_settings(data):
     return teams, sandbox
 
 
-def deployment_environment(path):
+def deployment_environment(path, check_secrets=True):
+    """The environment for Compose. check_secrets=False skips the secret file checks
+    for the moment before the OpenBao Agent has rendered them; main runs them after."""
     data = json.loads(Path(path).read_text())
     for name in ("gateway_image", "caddy_image"):
         if not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", data.get(name, "")):
@@ -144,10 +217,11 @@ def deployment_environment(path):
     if any(key.startswith("KIONGA_SANDBOX_") for key in values):
         raise ValueError("sandbox settings belong in agent_teams.sandbox in the deployment file, not the config file")
     teams, sandbox = team_settings(data)
-    directory = Path(data["secrets_directory"]).resolve(strict=True)
-    references = reference_settings(data)[0]
-    for name in (*REQUIRED_SECRETS, *(TEAM_SECRETS if teams else ()), *(SANDBOX_SECRETS if sandbox else ()), *references):
-        check_secret_file(directory, name)
+    settings = secret_settings(data)
+    directory = secrets_directory(data, settings)
+    names = secret_names(data)
+    if check_secrets:
+        check_secret_files(directory, names)
     # Do not allow repository .env or inherited Kionga variables to change a release.
     env = {k: v for k, v in os.environ.items() if k in (
         "PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "SSH_AUTH_SOCK",
@@ -167,7 +241,16 @@ def deployment_environment(path):
     if sandbox:
         env.update(KIONGA_SANDBOX_MANAGER_IMAGE=sandbox["manager_image"], KIONGA_SANDBOX_IMAGES=",".join(sandbox["images"]),
                    KIONGA_SANDBOX_GIT_HOSTS=",".join(sandbox.get("git_hosts", [])))
+    if settings["provider"] == "openbao":
+        env.update(KIONGA_OPENBAO_IMAGE=settings["image"], KIONGA_OPENBAO_STATE_DIR=settings["state_directory"])
     return env
+
+
+def check_secret_files(directory, names):
+    if not directory.is_dir():
+        raise ValueError(f"secrets_directory {directory} does not exist")
+    for name in names:
+        check_secret_file(directory, name)
 
 
 def compose_command(deployment):
@@ -176,7 +259,8 @@ def compose_command(deployment):
     teams, sandbox = team_settings(data)
     here = Path(__file__).parent
     files = ["compose.yaml", *(["compose.teams.yaml"] if teams else []), *(["compose.sandbox.yaml"] if sandbox else []),
-             *(["compose.sandbox-egress.yaml"] if sandbox.get("git_hosts") else [])]
+             *(["compose.sandbox-egress.yaml"] if sandbox.get("git_hosts") else []),
+             *(["compose.openbao.yaml"] if secret_settings(data)["provider"] == "openbao" else [])]
     command = ["docker", "compose", "--env-file", "/dev/null"]
     for name in files:
         command += ["-f", str(here / name)]
@@ -215,7 +299,7 @@ def reference_overlay(data):
     files, allowlists = reference_settings(data)
     if not (files or any(allowlists.values())):
         return None
-    directory = Path(data["secrets_directory"]).resolve(strict=True)
+    directory = secrets_directory(data, secret_settings(data))
     environment = {f"{name}_FILE": f"/run/secrets/{name}" for name in files}
     for key, names in allowlists.items():
         if names:
@@ -229,6 +313,91 @@ def reference_overlay(data):
         json.dump(overlay, output)  # JSON is valid YAML
     atexit.register(lambda: Path(path).unlink(missing_ok=True))
     return path
+
+
+def openbao_entries(names):
+    """One file per secret, named as the installer expects it, from its place in KV."""
+    return [openbao_agent.Entry(name, KV_PATHS.get(name, REFERENCE_KV_PATH), name) for name in names]
+
+
+def openbao_compose():
+    return ["docker", "compose", "--env-file", "/dev/null", "-f", str(Path(__file__).parent / "compose.openbao.yaml")]
+
+
+def bootstrap_command():
+    return ["bash", str(ROOT / "scripts/openbao-bootstrap.sh")]
+
+
+def openbao_help(settings, names, status):
+    state = settings["state_directory"]
+    paths = sorted({entry.path for entry in openbao_entries(names)})
+    agent_paths = " ".join(f"--agent-path {path}" for path in paths)
+    where = ", ".join(f"kionga/{entry.path} {entry.key}" for entry in openbao_entries(names))
+    return (
+        f"OpenBao is not ready ({status}). The platform was not started or changed.\n\n"
+        "First time, initialize it and create the Agent's login. KEYS is a private file that will hold the "
+        "unseal keys and the root token; keep it off this server:\n"
+        f"  scripts/openbao-bootstrap.sh all --compose {PROJECT} --key-file KEYS --approle-dir {state}/approle {agent_paths}\n"
+        "Then write each secret this deployment needs, from files at DIR/<path>/<NAME> or as random values:\n"
+        f"  scripts/openbao-bootstrap.sh seed --compose {PROJECT} --key-file KEYS --from-dir DIR\n"
+        f"  ({where})\n\n"
+        "After a restart OpenBao is sealed. Open it, then run this command again:\n"
+        f"  scripts/openbao-bootstrap.sh unseal --compose {PROJECT} --key-file KEYS\n\n"
+        'To deliver the secret files yourself instead, set "secrets": {"provider": "files"} in the deployment file.')
+
+
+def start_openbao(data, env):
+    """Start OpenBao and its Agent, and return once every secret file is rendered.
+    The files are removed first, so what the checks then read came from OpenBao now."""
+    settings = secret_settings(data)
+    names = secret_names(data)
+    directory = secrets_directory(data, settings)
+    state = Path(settings["state_directory"])
+    bootstrap_env = {**env, "KIONGA_COMPOSE": "docker compose"}
+    compose = openbao_compose()
+    try:
+        for path in (state, state / "approle"):
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o750, parents=True, exist_ok=True)
+    except PermissionError as error:
+        raise RuntimeError(f"cannot create {error.filename}; create it as root, or point secrets_directory and "
+                           "secrets.openbao.state_directory at directories this user can write") from None
+    subprocess.run([*bootstrap_command(), "tls", "--tls-dir", str(state / "tls")], env=bootstrap_env, check=True)
+    openbao_agent.write_agent_files(state / "agent", openbao_entries(names), "0640", settings["render_interval_seconds"])
+    if subprocess.run([*compose, "pull", "--quiet", "openbao"], env=env).returncode != 0:
+        raise SystemExit(PULL_HELP)
+    subprocess.run([*compose, "up", "-d", "--no-build", "--pull", "never", "openbao"], env=env, check=True)
+    result = subprocess.run([*bootstrap_command(), "status", "--compose", PROJECT], env=bootstrap_env, capture_output=True, text=True)
+    status = result.stdout.strip() or "no answer from the openbao service"
+    ready = result.returncode == 0 and status.endswith("initialized=true sealed=false")
+    if not ready or not all((state / "approle" / name).is_file() for name in ("role-id", "secret-id")):
+        raise RuntimeError(openbao_help(settings, names, status if not ready else "the Agent has no role-id and secret-id"))
+    for name in names:
+        target = directory / name
+        if target.is_dir() and not target.is_symlink():
+            target.rmdir()  # an engine creates an empty directory where a bind source was missing
+        elif target.exists() or target.is_symlink():
+            target.unlink()
+    subprocess.run([*compose, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", "openbao-agent"],
+                   env=env, check=True)
+    deadline = time.monotonic() + settings["wait_seconds"]
+    while True:
+        missing = [name for name in names if not (directory / name).is_file() or (directory / name).stat().st_size == 0]
+        if not missing:
+            return
+        if time.monotonic() >= deadline:
+            where = ", ".join(f"kionga/{entry.path} {entry.key}" for entry in openbao_entries(missing))
+            raise RuntimeError(
+                f"the OpenBao Agent did not render: {', '.join(missing)}. Write the missing values ({where}) with "
+                f"scripts/openbao-bootstrap.sh seed --compose {PROJECT}, and check: docker compose -p {PROJECT} logs openbao-agent. "
+                "The platform was not started or changed.")
+        time.sleep(2)
+
+
+def platform_services(compose, env):
+    """Every service but OpenBao and its Agent: recreating OpenBao would seal it."""
+    result = subprocess.run([*compose, "config", "--services"], env=env, check=True, capture_output=True, text=True)
+    return [name for name in result.stdout.split() if name not in OPENBAO_SERVICES]
 
 
 def check_sandbox_runtime(env):
@@ -264,22 +433,40 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("deployment", help="non-secret deployment JSON")
     parser.add_argument("--validate-only", action="store_true")
-    parser.add_argument("--stop", action="store_true", help="stop services without deleting data")
+    parser.add_argument("--stop", action="store_true", help="stop services without deleting data (OpenBao too: it is sealed when it starts again)")
+    parser.add_argument("--secrets-only", action="store_true",
+                        help="with the bundled OpenBao: start it and its Agent, render and check the secret files, and stop there")
     args = parser.parse_args()
-    env = deployment_environment(args.deployment)
+    data = json.loads(Path(args.deployment).read_text())
+    openbao = secret_settings(data)["provider"] == "openbao"
+    if args.secrets_only and not openbao:
+        raise ValueError("--secrets-only needs the bundled OpenBao (secrets.provider openbao)")
+    # With OpenBao the secret files do not exist until its Agent has rendered them.
+    env = deployment_environment(args.deployment, check_secrets=not openbao)
     compose = compose_command(args.deployment)
     subprocess.run([*compose, "config", "--quiet"], env=env, check=True)
     if args.stop:
         subprocess.run([*compose, "stop"], env=env, check=True)
         return
     if args.validate_only:
-        print("VM deployment inputs and Compose configuration validated")
+        print("VM deployment inputs and Compose configuration validated" +
+              ("; the secret files are checked when OpenBao has rendered them" if openbao else ""))
         return
+    if openbao:
+        start_openbao(data, env)
+        # The same gate as files you deliver yourself.
+        check_secret_files(secrets_directory(data, secret_settings(data)), secret_names(data))
+        if args.secrets_only:
+            print("OpenBao rendered and the installer accepted: " + ", ".join(secret_names(data)))
+            return
     if env.get("KIONGA_SANDBOX_IMAGES"):
         check_sandbox_runtime(env)
     pull_images(compose, env)
     pull_sandbox_images(env)
-    subprocess.run([*compose, "up", "-d", "--no-build", "--pull", "never", "--force-recreate"], env=env, check=True)
+    up = [*compose, "up", "-d", "--no-build", "--pull", "never", "--force-recreate"]
+    if openbao:
+        up += ["--no-deps", *platform_services(compose, env)]
+    subprocess.run(up, env=env, check=True)
     url = "https://" + env["KIONGA_DOMAIN"] + "/api/v1/ready"
     for _ in range(60):
         try:

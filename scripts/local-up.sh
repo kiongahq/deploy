@@ -15,6 +15,12 @@ PORT_STATE="$ROOT/.local-state/ports.env"
 SECRET_STATE="$ROOT/.local-state/secrets.env"
 LOCAL_SECRETS=(POSTGRES_PASSWORD JUPYTER_TOKEN IDE_PASSWORD KIONGA_WORKSPACE_JOB_TOKEN KIONGA_SANDBOX_TOKEN TRACE_PROXY_PROJECT_KEY SERVING_OBJECTSTORE_ACCESS_KEY SERVING_OBJECTSTORE_SECRET_KEY)
 MIN_LOCAL_SECRET_LENGTH=32
+# Where secrets come from: local (generated values in .local-state, the default)
+# or openbao (--secrets openbao, make local-up SECRETS=openbao): the bundled
+# OpenBao owns the secrets `python3 scripts/openbao_agent.py names` lists and
+# its Agent renders them as files. The choice is remembered for this checkout.
+SECRETS_MODE_STATE="$ROOT/.local-state/secrets-mode"
+OPENBAO_STATE="${KIONGA_OPENBAO_STATE:-$ROOT/.local-state/openbao}"
 # Port variables the operator set in the shell for this command. Only these are
 # never moved; ports from .env, defaults and remembered choices may move.
 PINNED_PORTS=" "
@@ -213,6 +219,64 @@ ensure_local_secrets() {
   chmod 600 "$temporary"
   printf '%s' "$content" >"$temporary"
   mv "$temporary" "$SECRET_STATE"
+}
+
+# local or openbao: --secrets, then KIONGA_SECRETS, then the remembered choice.
+SECRETS_MODE=""
+select_secrets_mode() {
+  local requested="$1"
+  SECRETS_MODE="${requested:-${KIONGA_SECRETS:-}}"
+  [[ -n "$SECRETS_MODE" || ! -f "$SECRETS_MODE_STATE" ]] || SECRETS_MODE="$(cat "$SECRETS_MODE_STATE")"
+  SECRETS_MODE="${SECRETS_MODE:-local}"
+  [[ "$SECRETS_MODE" == local || "$SECRETS_MODE" == openbao ]] || fail "--secrets takes local or openbao (received '$SECRETS_MODE')"
+  mkdir -p "$(dirname "$SECRETS_MODE_STATE")"
+  printf '%s\n' "$SECRETS_MODE" >"$SECRETS_MODE_STATE"
+  # scripts/container.sh reads the same choice for every compose call.
+  export KIONGA_SECRETS="$SECRETS_MODE"
+}
+
+# One source per secret: with OpenBao, a value in the shell or .env would be
+# ignored by the services that read the Agent's file. Names only, never values.
+refuse_openbao_names() {
+  local var names
+  names="$(python3 "$ROOT/scripts/openbao_agent.py" names)" || fail "could not list the secrets OpenBao owns"
+  for var in $names; do
+    if [[ -n "${!var:-}" || -n "$(secret_from_file "$var" "$ROOT/.env")" ]]; then
+      fail "$var is set in the shell or .env, but with --secrets openbao it comes from OpenBao. Remove it (to keep its value, write it with scripts/openbao-bootstrap.sh seed --from-dir), or use --secrets local."
+    fi
+  done
+}
+
+# Start the bundled OpenBao and make it ready with no questions asked: this is
+# a development machine, so the unseal keys stay in .local-state beside the
+# data and every start unseals. A server install keeps them elsewhere
+# (public-up.sh). Every step keeps what exists; nothing is printed.
+ensure_openbao() {
+  local project key_file="$OPENBAO_STATE/init.json" path spec seed_dir status=0
+  local -a bootstrap=(bash "$ROOT/scripts/openbao-bootstrap.sh") paths=() seeds=()
+  project="${COMPOSE_PROJECT_NAME:-$(secret_from_file COMPOSE_PROJECT_NAME "$ROOT/.env")}"
+  project="${project:-kionga}"
+  export KIONGA_OPENBAO_STATE="$OPENBAO_STATE"
+  ( umask 077; mkdir -p "$OPENBAO_STATE/approle" ) || return 1
+  "${bootstrap[@]}" tls --tls-dir "$OPENBAO_STATE/tls" || return 1
+  python3 "$ROOT/scripts/openbao_agent.py" render --out "$OPENBAO_STATE/agent" --interval "${KIONGA_OPENBAO_RENDER_SECONDS:-60}" || return 1
+  compose up --detach --pull never --no-build openbao || return 1
+  for path in $(python3 "$ROOT/scripts/openbao_agent.py" paths); do paths+=(--agent-path "$path"); done
+  for spec in $(python3 "$ROOT/scripts/openbao_agent.py" seeds); do seeds+=(--generate "$spec"); done
+  if ! "${bootstrap[@]}" all --compose "$project" --key-file "$key_file" --approle-dir "$OPENBAO_STATE/approle" "${paths[@]}"; then
+    [[ -f "$key_file" ]] || printf 'OpenBao holds data from an earlier start, but %s is missing. Restore that file; without it the data cannot be opened.\n' "$key_file" >&2
+    return 1
+  fi
+  # The console login printed at the end stays admin / kionga-local unless a
+  # password is already stored.
+  seed_dir="$(umask 077; mktemp -d "$OPENBAO_STATE/seed.XXXXXX")" || return 1
+  ( umask 077; mkdir "$seed_dir/gateway" && printf '%s' kionga-local >"$seed_dir/gateway/KIONGA_LOCAL_PASSWORD" ) || status=1
+  if ((status == 0)); then
+    "${bootstrap[@]}" seed --compose "$project" --key-file "$key_file" --from-dir "$seed_dir" "${seeds[@]}" || status=1
+  fi
+  rm -f "$seed_dir/gateway/KIONGA_LOCAL_PASSWORD"
+  rmdir "$seed_dir/gateway" "$seed_dir" 2>/dev/null || true
+  return "$status"
 }
 
 # Remembered port moves keep URLs stable across restarts. A variable set in
@@ -548,6 +612,9 @@ diagnostics() {
   compose ps --all >&2 || true
   printf '\n==> Recent bootstrap logs\n' >&2
   compose logs --no-color --tail 40 gateway postgres kafka kafka-rest objectstore mlflow >&2 || true
+  if [[ "$SECRETS_MODE" == openbao ]]; then
+    compose logs --no-color --tail 40 openbao openbao-agent >&2 || true
+  fi
 }
 
 published_port() {
@@ -584,10 +651,19 @@ wait_for_gateway() {
 }
 
 main() {
-  local gateway_port jupyter_port
+  local gateway_port jupyter_port requested_secrets=""
+  while (($# > 0)); do
+    case "$1" in
+      --secrets) (($# >= 2)) || fail "--secrets takes local or openbao"; requested_secrets="$2"; shift 2 ;;
+      --secrets=*) requested_secrets="${1#--secrets=}"; shift ;;
+      *) fail "unknown argument: $1 (usage: scripts/local-up.sh [--secrets local|openbao])" ;;
+    esac
+  done
   require_positive_integer KIONGA_START_RETRIES "$MAX_ATTEMPTS"
   require_positive_integer KIONGA_START_TIMEOUT_SECONDS "$START_TIMEOUT_SECONDS"
   [[ "$BUILD_MODE" == auto || "$BUILD_MODE" == missing || "$BUILD_MODE" == never ]] || fail "KIONGA_BUILD_MODE must be missing, auto or never"
+  select_secrets_mode "$requested_secrets"
+  [[ "$SECRETS_MODE" != openbao ]] || refuse_openbao_names
   ensure_engine
   ensure_local_secrets
   load_port_choices
@@ -601,6 +677,14 @@ main() {
         diagnostics
         fail "image downloads still failed after $MAX_ATTEMPTS attempts. Re-run 'make local-up'; completed layers remain cached."
       }
+  fi
+
+  if [[ "$SECRETS_MODE" == openbao ]]; then
+    printf '\n==> Starting OpenBao and writing the secrets it owns\n'
+    ensure_openbao || {
+      diagnostics
+      fail "OpenBao could not be started or bootstrapped. Its state is in $OPENBAO_STATE; 'make local-up SECRETS=local' goes back to generated secrets."
+    }
   fi
 
   if [[ "$BUILD_MODE" == never ]]; then
@@ -635,6 +719,9 @@ main() {
   printf '  Status:   make local-status\n'
   printf '  Logs:     make local-logs\n'
   printf '  Stop:     make local-down\n'
+  if [[ "$SECRETS_MODE" == openbao ]]; then
+    printf '  Secrets:  OpenBao (keys and login files in %s; make local-up SECRETS=local to go back)\n' "$OPENBAO_STATE"
+  fi
 }
 
 # Sourcing the script (tests) defines the functions without starting anything.

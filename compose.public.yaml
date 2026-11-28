@@ -3,6 +3,13 @@
 #   docker compose -f compose.yaml -f compose.public.yaml up -d
 # Requirements: a DNS record pointing at this VM and a filled-in .env
 # (see .env.example). No service is swapped — local == deployed.
+#
+# Secrets from OpenBao (public-up.sh does this by default): add
+#   -f compose.secrets.yaml -f compose.public.secrets.yaml --profile secrets
+# and set KIONGA_SECRETS_IN_OPENBAO to an empty value. The secrets OpenBao owns
+# (scripts/openbao_agent.py) are then refused in .env instead of required: the
+# ${NAME:-${KIONGA_SECRETS_IN_OPENBAO?...}} lines below still stop `config` when
+# a value is missing and that variable is not set at all.
 
 name: kionga
 
@@ -24,8 +31,8 @@ services:
       DEX_ADMIN_EMAIL: ${DEX_ADMIN_EMAIL:?set DEX_ADMIN_EMAIL in .env}
       DEX_ADMIN_PASSWORD_HASH: ${DEX_ADMIN_PASSWORD_HASH:?set DEX_ADMIN_PASSWORD_HASH in .env}
       KIONGA_INTERNAL_TOKEN: ${KIONGA_INTERNAL_TOKEN:?set KIONGA_INTERNAL_TOKEN in .env (see .env.example)}
-      KIONGA_LOCAL_PASSWORD: ${KIONGA_LOCAL_PASSWORD:?set KIONGA_LOCAL_PASSWORD in .env (see .env.example)}
-      DEX_CLIENT_SECRET: ${DEX_CLIENT_SECRET:?set DEX_CLIENT_SECRET in .env (see .env.example)}
+      KIONGA_LOCAL_PASSWORD: ${KIONGA_LOCAL_PASSWORD:-${KIONGA_SECRETS_IN_OPENBAO?set KIONGA_LOCAL_PASSWORD in .env (see .env.example)}}
+      DEX_CLIENT_SECRET: ${DEX_CLIENT_SECRET:-${KIONGA_SECRETS_IN_OPENBAO?set DEX_CLIENT_SECRET in .env (see .env.example)}}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
       OBJECTSTORE_ACCESS_KEY: ${OBJECTSTORE_ACCESS_KEY:?set OBJECTSTORE_ACCESS_KEY in .env (see .env.example)}
       OBJECTSTORE_SECRET_KEY: ${OBJECTSTORE_SECRET_KEY:?set OBJECTSTORE_SECRET_KEY in .env (see .env.example)}
@@ -38,10 +45,10 @@ services:
       IDE_PASSWORD: ${IDE_PASSWORD:?set IDE_PASSWORD in .env (see .env.example)}
       KIONGA_WORKSPACE_JOB_TOKEN: ${KIONGA_WORKSPACE_JOB_TOKEN:?set KIONGA_WORKSPACE_JOB_TOKEN in .env (see .env.example)}
       KIONGA_WORKSPACE_API_TOKEN: ${KIONGA_WORKSPACE_API_TOKEN:?set KIONGA_WORKSPACE_API_TOKEN in .env (see .env.example)}
-      KIONGA_DESIGNER_RUNNER_TOKEN: ${KIONGA_DESIGNER_RUNNER_TOKEN:?set KIONGA_DESIGNER_RUNNER_TOKEN in .env (see .env.example)}
+      KIONGA_DESIGNER_RUNNER_TOKEN: ${KIONGA_DESIGNER_RUNNER_TOKEN:-${KIONGA_SECRETS_IN_OPENBAO?set KIONGA_DESIGNER_RUNNER_TOKEN in .env (see .env.example)}}
       LANGFLOW_SUPERUSER_PASSWORD: ${LANGFLOW_SUPERUSER_PASSWORD:?set LANGFLOW_SUPERUSER_PASSWORD in .env (see .env.example)}
       LANGFLOW_SECRET_KEY: ${LANGFLOW_SECRET_KEY:?set LANGFLOW_SECRET_KEY in .env (see .env.example)}
-      KIONGA_SANDBOX_TOKEN: ${KIONGA_SANDBOX_TOKEN:?set KIONGA_SANDBOX_TOKEN in .env (see .env.example)}
+      KIONGA_SANDBOX_TOKEN: ${KIONGA_SANDBOX_TOKEN:-${KIONGA_SECRETS_IN_OPENBAO?set KIONGA_SANDBOX_TOKEN in .env (see .env.example)}}
       KIONGA_SANDBOX_IMAGES: ${KIONGA_SANDBOX_IMAGES:?set KIONGA_SANDBOX_IMAGES in .env (see .env.example)}
       # Read only so the preflight can refuse them. The sandbox-manager service
       # below pins its own values and never reads these two from .env.
@@ -53,6 +60,12 @@ services:
       SERVING_OBJECTSTORE_SECRET_KEY: ${SERVING_OBJECTSTORE_SECRET_KEY:?set SERVING_OBJECTSTORE_SECRET_KEY in .env (see .env.example)}
       KIONGA_SSO_LDAP: ${KIONGA_SSO_LDAP:-false}
       DEX_LDAP_BIND_PASSWORD: ${DEX_LDAP_BIND_PASSWORD:-}
+      # A literal: only compose.public.secrets.yaml turns the OpenBao rules on,
+      # so no .env value can make the preflight skip a secret this file needs.
+      KIONGA_SECRETS: env
+      # Read only so the OpenBao rules can refuse them.
+      KIONGA_CREDENTIAL_KEY: ${KIONGA_CREDENTIAL_KEY:-}
+      DEX_KIONGA_CLIENT_SECRET: ${DEX_KIONGA_CLIENT_SECRET:-}
 
   caddy:
     image: caddy:2.8
@@ -82,7 +95,7 @@ services:
     environment:
       DEX_ISSUER: https://${KIONGA_DOMAIN}/dex
       KIONGA_GATEWAY_URL: https://${KIONGA_DOMAIN}
-      DEX_KIONGA_CLIENT_SECRET: ${DEX_CLIENT_SECRET:?set DEX_CLIENT_SECRET in .env}
+      DEX_KIONGA_CLIENT_SECRET: ${DEX_CLIENT_SECRET:-${KIONGA_SECRETS_IN_OPENBAO?set DEX_CLIENT_SECRET in .env}}
       KIONGA_SSO_LDAP: ${KIONGA_SSO_LDAP:-false}
       KIONGA_SSO_DEMO: "false"
       DEX_ADMIN_EMAIL: ${DEX_ADMIN_EMAIL:?set DEX_ADMIN_EMAIL in .env}
@@ -105,7 +118,7 @@ services:
       OIDC_CLIENT_SECRET: ${DEX_CLIENT_SECRET}
       OIDC_REDIRECT_URL: https://${KIONGA_DOMAIN}/auth/callback
       # Break-glass local admin next to single sign-on: never the local default.
-      KIONGA_LOCAL_PASSWORD: ${KIONGA_LOCAL_PASSWORD:?set KIONGA_LOCAL_PASSWORD in .env (break-glass admin)}
+      KIONGA_LOCAL_PASSWORD: ${KIONGA_LOCAL_PASSWORD:-${KIONGA_SECRETS_IN_OPENBAO?set KIONGA_LOCAL_PASSWORD in .env (break-glass admin)}}
       KIONGA_ALLOWED_ORIGIN: https://${KIONGA_DOMAIN}
       KIONGA_INTERNAL_TOKEN: ${KIONGA_INTERNAL_TOKEN:?set KIONGA_INTERNAL_TOKEN in .env}
     ports: !reset []  # only reachable through Caddy
@@ -168,7 +181,7 @@ services:
       KIONGA_ENVIRONMENT: production
       KIONGA_SANDBOX_RUNTIME: runsc
       KIONGA_SANDBOX_ALLOW_UNSAFE_RUNTIME: ""
-      KIONGA_SANDBOX_TOKEN: ${KIONGA_SANDBOX_TOKEN:?set KIONGA_SANDBOX_TOKEN in .env (see .env.example)}
+      KIONGA_SANDBOX_TOKEN: ${KIONGA_SANDBOX_TOKEN:-${KIONGA_SECRETS_IN_OPENBAO?set KIONGA_SANDBOX_TOKEN in .env (see .env.example)}}
       KIONGA_SANDBOX_IMAGES: ${KIONGA_SANDBOX_IMAGES:?set KIONGA_SANDBOX_IMAGES in .env (see .env.example)}
   prefect-server: {restart: unless-stopped, ports: !reset []}
   # The workbench stays private on the VM; reach it over an SSH tunnel:
