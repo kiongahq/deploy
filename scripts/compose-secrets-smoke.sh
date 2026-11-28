@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Live check of the Compose secrets profile (the compose-secrets job in
+# .github/workflows/ci.yml). It uses the functions of scripts/local-up.sh, so it
+# runs exactly what `make local-up SECRETS=openbao` runs, and then proves:
+#   1. OpenBao starts (Raft, TLS, no dev mode), is initialized, unsealed and
+#      configured, and the Agent's AppRole files are written.
+#   2. A second bootstrap changes nothing: OpenBao's mounts, policy, role,
+#      secret-ids, transit key and KV versions, and every file in the state
+#      directory, are identical before and after.
+#   3. The gateway starts from Agent-rendered files: its variables are empty, the
+#      *_FILE variables name the files, and it accepts the break-glass password
+#      that only the rendered file holds.
+#   4. A value rotated in KV is re-rendered within the render interval, and the
+#      recreated gateway takes the new value and refuses the old one.
+# It needs a container engine and the platform checkout under KIONGA_SRC. Secret
+# values never reach stdout, stderr or an argument: they are compared as hashes,
+# and the one value a login needs travels through a mode-600 file.
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export KIONGA_OPENBAO_RENDER_SECONDS="${KIONGA_OPENBAO_RENDER_SECONDS:-5}"
+WORK="${KIONGA_SMOKE_WORK:-$(mktemp -d)}"
+# shellcheck source=scripts/local-up.sh
+source "$ROOT/scripts/local-up.sh"
+set -Eeuo pipefail
+KEY_FILE="$OPENBAO_STATE/init.json"
+
+step() { printf '\n==> %s\n' "$*"; }
+smoke_fail() { printf 'compose-secrets smoke: %s\n' "$*" >&2; diagnostics; exit 1; }
+sha() { python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read().rstrip(b"\n")).hexdigest())'; }
+
+# bao_root ARGS...: the bao CLI in the openbao container with the root token,
+# which travels on stdin like scripts/openbao-bootstrap.sh sends it.
+bao_root() {
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["root_token"])' "$KEY_FILE" |
+    compose exec -T openbao sh -c 'IFS= read -r t; BAO_TOKEN="$t"; export BAO_TOKEN; exec bao "$@"' sh "$@"
+}
+
+# What a rerun must not change: names, versions, policies and accessors only.
+fingerprint() {
+  local path
+  {
+    bao_root secrets list -format=json
+    bao_root auth list -format=json
+    bao_root read -format=json sys/policies/acl/kionga-agent-read
+    bao_root read -format=json auth/approle/role/kionga-agent
+    bao_root list -format=json auth/approle/role/kionga-agent/secret-id
+    bao_root read -format=json transit/keys/kionga-credential | python3 -c \
+      'import json, sys; d = json.load(sys.stdin)["data"]; print(d["latest_version"], d["derived"], d["type"])'
+    for path in $(python3 "$ROOT/scripts/openbao_agent.py" paths); do
+      bao_root kv metadata get -format=json -mount=kionga "$path" | python3 -c \
+        'import json, sys; d = json.load(sys.stdin)["data"]; print(d["current_version"], d["updated_time"])'
+    done
+    find "$OPENBAO_STATE" -type f ! -name '*.new' | LC_ALL=C sort | while IFS= read -r path; do
+      printf '%s %s %s\n' "${path#"$OPENBAO_STATE"/}" "$(stat -c %a "$path")" "$(sha <"$path")"
+    done
+  } | sha
+}
+
+file_hash() { compose exec -T openbao-agent cat "/run/kionga/secrets/$1" | sha; }
+kv_hash() { bao_root kv get -mount=kionga -field="$2" "$1" | sha; }
+
+login() { # login PASSWORD_FILE -> ok or refused
+  local headers
+  headers="$(curl -sS -o /dev/null -D - --max-time 10 --data-urlencode username=admin \
+    --data-urlencode "password@$1" "http://127.0.0.1:$GATEWAY_PORT/auth/local/login" | tr -d '\r')"
+  if grep -qi '^set-cookie: ' <<<"$headers" && ! grep -qi '^location: .*error=' <<<"$headers"; then
+    echo ok
+  else
+    echo refused
+  fi
+}
+
+wait_ready() {
+  local deadline=$((SECONDS + ${KIONGA_SMOKE_READY_SECONDS:-300}))
+  until curl -fsS --max-time 3 "http://127.0.0.1:$GATEWAY_PORT/api/v1/ready" >/dev/null 2>&1; do
+    ((SECONDS < deadline)) || smoke_fail "the gateway did not become ready"
+    sleep 3
+  done
+}
+
+step "Selecting OpenBao and generating the other local secrets"
+select_secrets_mode openbao
+refuse_openbao_names
+ensure_local_secrets
+GATEWAY_PORT="${GATEWAY_PORT:-8080}"
+
+step "Pulling OpenBao"
+compose pull --quiet openbao
+
+step "Bootstrapping OpenBao (first run)"
+ensure_openbao || smoke_fail "the first bootstrap failed"
+[[ "$(stat -c %a "$KEY_FILE")" == 600 ]] || smoke_fail "the key file is not mode 600"
+for name in role-id secret-id; do
+  [[ "$(stat -c %a "$OPENBAO_STATE/approle/$name")" == 600 ]] || smoke_fail "approle/$name is not mode 600"
+done
+bash "$ROOT/scripts/openbao-bootstrap.sh" status --compose kionga | grep -qx 'openbao initialized=true sealed=false' ||
+  smoke_fail "OpenBao is not initialized and unsealed"
+if compose exec -T openbao sh -c 'ps -o args 2>/dev/null || cat /proc/1/cmdline' | grep -q -- '-dev'; then
+  smoke_fail "OpenBao runs in dev mode"
+fi
+before="$(fingerprint)"
+
+step "Bootstrapping OpenBao again: nothing may change"
+ensure_openbao || smoke_fail "the second bootstrap failed"
+after="$(fingerprint)"
+[[ "$before" == "$after" ]] || smoke_fail "the second bootstrap changed OpenBao or its files ($before -> $after)"
+echo "second run changed nothing (state $after)"
+
+step "Building and starting the gateway from Agent-rendered files"
+compose build gateway objectstore-init
+compose up --detach --no-build gateway || smoke_fail "the gateway and its dependencies did not start"
+wait_ready
+container="$(compose ps -q gateway)"
+"${ENGINE[@]}" inspect -f '{{json .Config.Env}}' "$container" | python3 -c '
+import json, sys
+env = dict(item.split("=", 1) for item in json.load(sys.stdin))
+for name in ("OIDC_CLIENT_SECRET", "KIONGA_LOCAL_PASSWORD", "KIONGA_CREDENTIAL_KEY", "KIONGA_SANDBOX_TOKEN",
+             "KIONGA_AGENT_DESIGNER_RUNNER_TOKEN"):
+    assert env.get(name) == "", f"{name} still carries a value"
+    assert env.get(name + "_FILE") == "/run/kionga/secrets/" + name, f"{name}_FILE is not the rendered file"
+print("the gateway reads every OpenBao secret from its file")
+' || smoke_fail "the gateway environment is wrong"
+for item in gateway/OIDC_CLIENT_SECRET:gateway:OIDC_CLIENT_SECRET gateway/KIONGA_LOCAL_PASSWORD:gateway:KIONGA_LOCAL_PASSWORD \
+            dex/OIDC_CLIENT_SECRET:gateway:OIDC_CLIENT_SECRET sandbox-manager/KIONGA_SANDBOX_TOKEN:sandbox:KIONGA_SANDBOX_TOKEN; do
+  IFS=: read -r file path key <<<"$item"
+  [[ "$(file_hash "$file")" == "$(kv_hash "$path" "$key")" ]] || smoke_fail "$file does not hold kionga/$path $key"
+done
+password="$WORK/password"
+( umask 077; compose exec -T openbao-agent cat /run/kionga/secrets/gateway/KIONGA_LOCAL_PASSWORD >"$password" )
+[[ "$(login "$password")" == ok ]] || smoke_fail "the gateway refused the password the Agent rendered"
+echo "the gateway accepted the break-glass password from OpenBao"
+
+step "Rotating gateway/KIONGA_LOCAL_PASSWORD in OpenBao"
+old_hash="$(file_hash gateway/KIONGA_LOCAL_PASSWORD)"
+cp "$password" "$WORK/old-password"
+bash "$ROOT/scripts/openbao-bootstrap.sh" seed --compose kionga --key-file "$KEY_FILE" \
+  --rotate gateway/KIONGA_LOCAL_PASSWORD=hex:24
+new_kv="$(kv_hash gateway KIONGA_LOCAL_PASSWORD)"
+[[ "$new_kv" != "$old_hash" ]] || smoke_fail "the rotation wrote the same value"
+started=$SECONDS deadline=$((SECONDS + 4 * KIONGA_OPENBAO_RENDER_SECONDS + 30))
+until [[ "$(file_hash gateway/KIONGA_LOCAL_PASSWORD)" == "$new_kv" ]]; do
+  ((SECONDS < deadline)) || smoke_fail "the Agent did not re-render the rotated value"
+  sleep 1
+done
+echo "re-rendered $((SECONDS - started))s after the rotation (interval ${KIONGA_OPENBAO_RENDER_SECONDS}s)"
+( umask 077; compose exec -T openbao-agent cat /run/kionga/secrets/gateway/KIONGA_LOCAL_PASSWORD >"$password" )
+compose up --detach --no-build --no-deps --force-recreate gateway
+wait_ready
+[[ "$(login "$password")" == ok ]] || smoke_fail "the recreated gateway refused the rotated password"
+[[ "$(login "$WORK/old-password")" == refused ]] || smoke_fail "the recreated gateway still accepts the old password"
+echo "the recreated gateway takes the rotated value and refuses the old one"
+rm -f "$password" "$WORK/old-password"
+
+step "compose-secrets smoke: ok"

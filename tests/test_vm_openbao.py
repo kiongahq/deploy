@@ -44,6 +44,7 @@ def logged_in(data):
     approle.mkdir(parents=True)
     for name in ("role-id", "secret-id"):
         (approle / name).write_text("x")
+        (approle / name).chmod(0o600)
 
 
 class Engine:
@@ -200,6 +201,29 @@ def test_a_sealed_or_new_openbao_stops_the_start_and_says_what_to_run(tmp_path, 
     assert not engine.ran("openbao-agent") and not engine.ran("--force-recreate")
 
 
+def test_the_agent_runs_as_the_deploy_user_in_the_platform_group(tmp_path):
+    path, _ = inputs(tmp_path)
+    env = vm.deployment_environment(path, check_secrets=False)
+    assert env["KIONGA_OPENBAO_AGENT_USER"] == f"{os.getuid()}:65532"
+
+
+@pytest.mark.parametrize("problem,message", [("owner", "belongs to another user"), ("mode", "readable by group or others")])
+def test_login_files_the_agent_could_not_read_or_others_could_stop_the_start(tmp_path, monkeypatch, problem, message):
+    # The Agent has no capability, so a login file another user owns would leave it
+    # unable to log in, and the platform would wait for files that never come.
+    path, data = inputs(tmp_path)
+    logged_in(data)
+    if problem == "owner":
+        other = os.getuid() + 1
+        monkeypatch.setattr(vm.os, "getuid", lambda: other)
+    else:
+        (Path(data["secrets"]["openbao"]["state_directory"]) / "approle" / "secret-id").chmod(0o640)
+    engine = Engine(monkeypatch, data)
+    with pytest.raises(RuntimeError, match=message):
+        run_main(monkeypatch, path)
+    assert not engine.ran("openbao-agent") and not engine.ran("--force-recreate")
+
+
 def test_an_agent_without_its_login_files_stops_the_start(tmp_path, monkeypatch):
     path, data = inputs(tmp_path)
     engine = Engine(monkeypatch, data)
@@ -300,8 +324,9 @@ def test_the_openbao_file_never_enables_dev_mode_or_publishes_a_port():
         assert "docker.sock" not in json.dumps(service), name
     assert services["networks"] == {"openbao": {"internal": True}}
     agent = services["services"]["openbao-agent"]
-    # Owner root, group 65532, as the file checks and the gateway expect.
-    assert agent["user"] == "0:65532" and agent["cap_add"] == ["DAC_OVERRIDE"]
+    # The deploy user in the platform group, with no capability at all: it owns
+    # what the Agent reads and writes, so root is never needed.
+    assert agent["user"] == "${KIONGA_OPENBAO_AGENT_USER:?supply through vm/up.py}" and "cap_add" not in agent
     assert "${KIONGA_SECRETS_DIR:?supply through vm/up.py}:/run/kionga/secrets" in agent["volumes"]
     assert yaml.safe_load((ROOT / "vm/compose.yaml").read_text())["services"]["gateway"]["networks"] == ["backend"]
 

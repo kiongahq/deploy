@@ -39,17 +39,17 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
-  # Logs in with AppRole and writes one file per secret into secrets_directory:
-  # owner root, group 65532 (the gateway's), mode 0640, as the installer's file
-  # checks require. Root with one capability, so it can read the two credential
-  # files and write the directory whoever owns them on the host.
+  # Logs in with AppRole and writes one file per secret into secrets_directory.
+  # It runs as the user that runs vm/up.py, in group 65532 (the platform
+  # containers' group), with no capability: that user owns the two login files,
+  # the Agent configuration and secrets_directory, and each file it writes is
+  # owner that user, group 65532, mode 0640, as the installer's checks require.
   openbao-agent:
     image: ${KIONGA_OPENBAO_IMAGE:?supply digest through vm/up.py}
     restart: unless-stopped
-    user: "0:65532"
+    user: ${KIONGA_OPENBAO_AGENT_USER:?supply through vm/up.py}
     read_only: true
     cap_drop: [ALL]
-    cap_add: [DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]
     tmpfs: ["/tmp:size=16m"]
     mem_limit: 256m
