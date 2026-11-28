@@ -6,3 +6,5 @@
 47dcfb82c2cdabac2fff9fa49feea8e045f6ef5a:tests/test_support_bundle.py:jwt:32
 # An sk-proj- prefix followed by the alphabet.
 47dcfb82c2cdabac2fff9fa49feea8e045f6ef5a:tests/test_support_bundle.py:generic-api-key:37
+# KIONGA_SECRETS="local" is the secrets mode (local or openbao), not a credential.
+330630af35f82405e2afc3e225c533f493b72995:tests/test_compose_secrets.py:generic-api-key:328

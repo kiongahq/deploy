@@ -37,24 +37,25 @@ bao_root() {
 }
 
 # What a rerun must not change: names, versions, policies and accessors only.
+# One line per item, "label hash", so a difference names the item that moved.
+# Responses are reduced to their data: request ids change on every call.
+data_of() { python3 -c 'import json, sys; d = json.load(sys.stdin); print(json.dumps(d.get("data", d), sort_keys=True))'; }
 fingerprint() {
   local path
-  {
-    bao_root secrets list -format=json
-    bao_root auth list -format=json
-    bao_root read -format=json sys/policies/acl/kionga-agent-read
-    bao_root read -format=json auth/approle/role/kionga-agent
-    bao_root list -format=json auth/approle/role/kionga-agent/secret-id
-    bao_root read -format=json transit/keys/kionga-credential | python3 -c \
-      'import json, sys; d = json.load(sys.stdin)["data"]; print(d["latest_version"], d["derived"], d["type"])'
-    for path in $(python3 "$ROOT/scripts/openbao_agent.py" paths); do
-      bao_root kv metadata get -format=json -mount=kionga "$path" | python3 -c \
-        'import json, sys; d = json.load(sys.stdin)["data"]; print(d["current_version"], d["updated_time"])'
-    done
-    find "$OPENBAO_STATE" -type f ! -name '*.new' | LC_ALL=C sort | while IFS= read -r path; do
-      printf '%s %s %s\n' "${path#"$OPENBAO_STATE"/}" "$(stat -c %a "$path")" "$(sha <"$path")"
-    done
-  } | sha
+  printf 'mounts %s\n' "$(bao_root secrets list -format=json | data_of | sha)"
+  printf 'auths %s\n' "$(bao_root auth list -format=json | data_of | sha)"
+  printf 'agent-policy %s\n' "$(bao_root read -format=json sys/policies/acl/kionga-agent-read | data_of | sha)"
+  printf 'agent-role %s\n' "$(bao_root read -format=json auth/approle/role/kionga-agent | data_of | sha)"
+  printf 'secret-ids %s\n' "$(bao_root list -format=json auth/approle/role/kionga-agent/secret-id | data_of | sha)"
+  printf 'transit-key %s\n' "$(bao_root read -format=json transit/keys/kionga-credential | python3 -c \
+    'import json, sys; d = json.load(sys.stdin)["data"]; print(d["latest_version"], d["derived"], d["type"])')"
+  for path in $(python3 "$ROOT/scripts/openbao_agent.py" paths); do
+    printf 'kv/%s %s\n' "$path" "$(bao_root kv metadata get -format=json -mount=kionga "$path" | python3 -c \
+      'import json, sys; d = json.load(sys.stdin)["data"]; print(d["current_version"], d["updated_time"])')"
+  done
+  find "$OPENBAO_STATE" -type f ! -name '*.new' | LC_ALL=C sort | while IFS= read -r path; do
+    printf 'file/%s %s %s\n' "${path#"$OPENBAO_STATE"/}" "$(stat -c %a "$path")" "$(sha <"$path")"
+  done
 }
 
 file_hash() { compose exec -T openbao-agent cat "/run/kionga/secrets/$1" | sha; }
@@ -104,8 +105,11 @@ before="$(fingerprint)"
 step "Bootstrapping OpenBao again: nothing may change"
 ensure_openbao || smoke_fail "the second bootstrap failed"
 after="$(fingerprint)"
-[[ "$before" == "$after" ]] || smoke_fail "the second bootstrap changed OpenBao or its files ($before -> $after)"
-echo "second run changed nothing (state $after)"
+if [[ "$before" != "$after" ]]; then
+  diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true
+  smoke_fail "the second bootstrap changed OpenBao or its files (the lines above)"
+fi
+printf '%s\n' "$after" | cut -d' ' -f1 | tr '\n' ' ' | sed 's/^/second run changed none of: /'; echo
 
 step "Building and starting the gateway from Agent-rendered files"
 compose build gateway objectstore-init
