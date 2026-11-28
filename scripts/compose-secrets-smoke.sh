@@ -38,20 +38,40 @@ bao_root() {
 
 # What a rerun must not change: names, versions, policies and accessors only.
 # One line per item, "label hash", so a difference names the item that moved.
-# Responses are reduced to their data: request ids change on every call.
-data_of() { python3 -c 'import json, sys; d = json.load(sys.stdin); print(json.dumps(d.get("data", d), sort_keys=True))'; }
+# Responses are reduced to their data: request ids change on every call. Any
+# read that fails stops the run, so an empty answer can never match itself.
+data_of() {
+  python3 -c 'import json, sys
+d = json.load(sys.stdin)
+print(json.dumps(d.get("data", d) if isinstance(d, dict) else d, sort_keys=True))'
+}
+read_data() { bao_root read -format=json "$1" | data_of | sha; }
+list_data() { bao_root list -format=json "$1" | data_of | sha; }
+mount_data() { bao_root "$1" list -format=json | data_of | sha; }
+transit_data() {
+  bao_root read -format=json transit/keys/kionga-credential | python3 -c \
+    'import json, sys; d = json.load(sys.stdin)["data"]; print(d["latest_version"], d["derived"], d["type"])'
+}
+kv_version() {
+  bao_root kv metadata get -format=json -mount=kionga "$1" | python3 -c \
+    'import json, sys; d = json.load(sys.stdin)["data"]; print(d["current_version"], d["updated_time"])'
+}
+item() { # item LABEL COMMAND...
+  local label="$1" value
+  shift
+  value="$("$@")" || smoke_fail "could not read $label"
+  printf '%s %s\n' "$label" "$value"
+}
 fingerprint() {
   local path
-  printf 'mounts %s\n' "$(bao_root secrets list -format=json | data_of | sha)"
-  printf 'auths %s\n' "$(bao_root auth list -format=json | data_of | sha)"
-  printf 'agent-policy %s\n' "$(bao_root read -format=json sys/policies/acl/kionga-agent-read | data_of | sha)"
-  printf 'agent-role %s\n' "$(bao_root read -format=json auth/approle/role/kionga-agent | data_of | sha)"
-  printf 'secret-ids %s\n' "$(bao_root list -format=json auth/approle/role/kionga-agent/secret-id | data_of | sha)"
-  printf 'transit-key %s\n' "$(bao_root read -format=json transit/keys/kionga-credential | python3 -c \
-    'import json, sys; d = json.load(sys.stdin)["data"]; print(d["latest_version"], d["derived"], d["type"])')"
+  item mounts mount_data secrets
+  item auths mount_data auth
+  item agent-policy read_data sys/policies/acl/kionga-agent-read
+  item agent-role read_data auth/approle/role/kionga-agent
+  item secret-ids list_data auth/approle/role/kionga-agent/secret-id
+  item transit-key transit_data
   for path in $(python3 "$ROOT/scripts/openbao_agent.py" paths); do
-    printf 'kv/%s %s\n' "$path" "$(bao_root kv metadata get -format=json -mount=kionga "$path" | python3 -c \
-      'import json, sys; d = json.load(sys.stdin)["data"]; print(d["current_version"], d["updated_time"])')"
+    item "kv/$path" kv_version "$path"
   done
   find "$OPENBAO_STATE" -type f ! -name '*.new' | LC_ALL=C sort | while IFS= read -r path; do
     printf 'file/%s %s %s\n' "${path#"$OPENBAO_STATE"/}" "$(stat -c %a "$path")" "$(sha <"$path")"
@@ -100,11 +120,11 @@ bash "$ROOT/scripts/openbao-bootstrap.sh" status --compose kionga | grep -qx 'op
 if compose exec -T openbao sh -c 'ps -o args 2>/dev/null || cat /proc/1/cmdline' | grep -q -- '-dev'; then
   smoke_fail "OpenBao runs in dev mode"
 fi
-before="$(fingerprint)"
+before="$(fingerprint)" || exit 1
 
 step "Bootstrapping OpenBao again: nothing may change"
 ensure_openbao || smoke_fail "the second bootstrap failed"
-after="$(fingerprint)"
+after="$(fingerprint)" || exit 1
 if [[ "$before" != "$after" ]]; then
   diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true
   smoke_fail "the second bootstrap changed OpenBao or its files (the lines above)"
