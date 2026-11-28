@@ -64,6 +64,7 @@ openbao_agent = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(openbao_agent)
 
 PROJECT = "kionga-public"  # the name in vm/compose.yaml
+PLATFORM_GID = 65532  # the group every platform container in vm/compose*.yaml runs with
 SECRET_KEYS = {"provider", "openbao"}
 OPENBAO_KEYS = {"image", "state_directory", "render_interval_seconds", "wait_seconds"}
 OPENBAO_SERVICES = ("openbao", "openbao-agent")
@@ -242,7 +243,9 @@ def deployment_environment(path, check_secrets=True):
         env.update(KIONGA_SANDBOX_MANAGER_IMAGE=sandbox["manager_image"], KIONGA_SANDBOX_IMAGES=",".join(sandbox["images"]),
                    KIONGA_SANDBOX_GIT_HOSTS=",".join(sandbox.get("git_hosts", [])))
     if settings["provider"] == "openbao":
-        env.update(KIONGA_OPENBAO_IMAGE=settings["image"], KIONGA_OPENBAO_STATE_DIR=settings["state_directory"])
+        # The Agent runs as this user in the platform group, without capabilities.
+        env.update(KIONGA_OPENBAO_IMAGE=settings["image"], KIONGA_OPENBAO_STATE_DIR=settings["state_directory"],
+                   KIONGA_OPENBAO_AGENT_USER=f"{os.getuid()}:{PLATFORM_GID}")
     return env
 
 
@@ -372,6 +375,7 @@ def start_openbao(data, env):
     ready = result.returncode == 0 and status.endswith("initialized=true sealed=false")
     if not ready or not all((state / "approle" / name).is_file() for name in ("role-id", "secret-id")):
         raise RuntimeError(openbao_help(settings, names, status if not ready else "the Agent has no role-id and secret-id"))
+    check_login_files(state / "approle")
     for name in names:
         target = directory / name
         if target.is_dir() and not target.is_symlink():
@@ -392,6 +396,19 @@ def start_openbao(data, env):
                 f"scripts/openbao-bootstrap.sh seed --compose {PROJECT}, and check: docker compose -p {PROJECT} logs openbao-agent. "
                 "The platform was not started or changed.")
         time.sleep(2)
+
+
+def check_login_files(directory):
+    """The Agent runs as this user without capabilities, so this user must own the
+    two login files, and nobody else may read them."""
+    for name in ("role-id", "secret-id"):
+        info = (directory / name).stat()
+        if info.st_uid != os.getuid():
+            raise RuntimeError(f"{directory / name} belongs to another user. Run scripts/openbao-bootstrap.sh approle as the "
+                               "user that runs vm/up.py, or give that user the file (chown). The platform was not started or changed.")
+        if info.st_mode & 0o077:
+            raise RuntimeError(f"{directory / name} is readable by group or others; chmod 600 it. "
+                               "The platform was not started or changed.")
 
 
 def platform_services(compose, env):

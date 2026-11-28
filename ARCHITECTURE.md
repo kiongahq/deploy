@@ -93,6 +93,8 @@ mTLS, PostgreSQL backups and Dex settings.
   from OpenBao, and the writer of the Agent configuration (`vm/up.py` uses it
   too). `config/openbao/` holds the server configuration, its entrypoint and
   the Agent's health check.
+- `compose-secrets-smoke.sh`: the live Compose `secrets` lane (`compose-secrets`
+  in `.github/workflows/ci.yml`), built on the functions of `local-up.sh`.
 - `kind-ci-up.sh`, `e2e-runtime.py` and `kind/ci/`: the live-cluster lane
   (`.github/workflows/kubernetes-e2e.yml`). `support-bundle.py`: redacted
   diagnostics from a Kubernetes install.

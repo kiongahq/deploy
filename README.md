@@ -128,9 +128,13 @@ identity to log in with), reads only the KV paths it renders, and writes each
 secret to a file. Services read `<NAME>_FILE`.
 
 **Single server (`public-up.sh`, `vm/up.py`).** OpenBao is the default. The Agent
-writes every secret file into `secrets_directory` (owner root, group 65532, mode
-0640), and the installer's file checks decide whether the platform starts, as
-they do for files you deliver yourself. First start:
+runs as the user that runs `vm/up.py`, in group 65532 (the platform containers'
+group), with no capabilities. It writes every secret file into
+`secrets_directory` (owner that user, group 65532, mode 0640), and the
+installer's file checks decide whether the platform starts, as they do for files
+you deliver yourself. Run `openbao-bootstrap.sh` as that same user: `vm/up.py`
+refuses AppRole files another user owns, because the Agent could not read them.
+First start:
 
 ```bash
 bash public-up.sh /etc/kionga/deployment.json   # starts OpenBao, then stops and prints the next two commands
@@ -178,13 +182,29 @@ and prints the bootstrap commands; `KIONGA_SECRETS=env` keeps every secret in `.
 - *Rotate a secret.* `scripts/openbao-bootstrap.sh seed --compose PROJECT --key-file KEYS --rotate gateway/KIONGA_LOCAL_PASSWORD=hex:24`
   (or `--from-dir DIR --overwrite`). The Agent rewrites the file within a minute
   (`KIONGA_OPENBAO_RENDER_SECONDS`, or `secrets.openbao.render_interval_seconds`).
-  Services read secrets at start: recreate the reader (`docker compose up -d --force-recreate gateway`),
-  or run `public-up.sh` again on a single server.
+  Services read secrets at start: recreate the reader
+  (`bash scripts/container.sh compose -f compose.yaml up -d --force-recreate gateway`, which
+  adds the `secrets` overlay for you), or run `public-up.sh` again on a single server.
+  Never rotate `gateway/KIONGA_CREDENTIAL_KEY` this way: it encrypts stored account
+  credentials, which would no longer open with a new key.
 - *Rotate the Agent's login.* `scripts/openbao-bootstrap.sh approle --compose PROJECT --key-file KEYS --approle-dir DIR --agent-path ... --rotate-secret-id`,
   then restart `openbao-agent`.
 - *Renew TLS.* The CA and certificate last five years and the CA key is not kept.
   `scripts/openbao-bootstrap.sh tls --tls-dir DIR --renew`, restart `openbao` and
   `openbao-agent`, then unseal.
+- *Troubleshoot.* `openbao-agent` stays unhealthy until it has rendered every
+  file: `docker compose -p PROJECT logs openbao-agent` names the KV path it cannot
+  read (a missing value, or OpenBao still sealed). A stopped Agent after a failed
+  login usually means a stale `secret-id`: rerun `approle`, which replaces a
+  secret-id OpenBao no longer knows.
+
+The `compose-secrets` CI job (`scripts/compose-secrets-smoke.sh`) runs this on a
+real engine for every pull request: it bootstraps twice and checks the second
+run changes nothing, starts the gateway from the rendered files, rotates a value
+and checks the Agent re-renders it and the recreated gateway takes it. The
+gateway's OpenBao transit keyring (`KIONGA_KEY_PROVIDER=openbao`) is not in a
+platform release yet; it stays an opt-in of the Helm chart and is off in Compose,
+on a single server and in CI.
 
 ### Sandboxes
 

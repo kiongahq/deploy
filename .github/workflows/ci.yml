@@ -84,3 +84,32 @@ jobs:
       - run: helm lint helm/kionga --strict
       - run: bash -n public-up.sh scripts/*.sh helm/prerequisites/install.sh
       - run: python -m py_compile vm/up.py scripts/verify-production.py scripts/cloud-preflight.py scripts/build_inputs.py objectstore-init.py scripts/migrate_objects.py scripts/support-bundle.py scripts/e2e-runtime.py
+
+  # The Compose secrets profile on a real engine: OpenBao (Raft, TLS) and its
+  # Agent come up, the bootstrap runs twice and the second run changes nothing,
+  # the gateway starts from Agent-rendered files, and a value rotated in KV is
+  # re-rendered and taken by the recreated gateway (scripts/compose-secrets-smoke.sh).
+  # The gateway's OpenBao transit keyring is not in a platform release yet and
+  # stays off here.
+  compose-secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      KIONGA_SRC: ${{ github.workspace }}/src
+      KIONGA_ENGINE: docker
+      KIONGA_OPENBAO_RENDER_SECONDS: "5"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Clone the platform (gateway source)
+        run: git clone --depth=1 https://github.com/kiongahq/platform.git "$KIONGA_SRC/platform"
+      - name: Secrets profile, bootstrap twice, gateway from rendered files, rotation
+        run: bash scripts/compose-secrets-smoke.sh
+      - name: Service logs
+        if: failure()
+        env:
+          KIONGA_SECRETS: openbao
+        run: |
+          bash scripts/container.sh compose -f compose.yaml ps --all || true
+          bash scripts/container.sh compose -f compose.yaml logs --no-color --tail 200 openbao openbao-agent gateway dex || true
