@@ -132,8 +132,10 @@ def test_preflight_service_sees_the_values_it_must_refuse():
     service = overlay[overlay.index("public-preflight:"):overlay.index("  caddy:")]
     for name in (UNSAFE, "KIONGA_SANDBOX_RUNTIME"):
         assert "%s: ${%s:-}" % (name, name) in service
-    for name in ("KIONGA_SANDBOX_TOKEN", "KIONGA_SANDBOX_IMAGES"):
-        assert "%s: ${%s:?" % (name, name) in service
+    assert "KIONGA_SANDBOX_IMAGES: ${KIONGA_SANDBOX_IMAGES:?" in service
+    # Still required: `config` stops when the token is missing, unless the
+    # secrets profile says OpenBao owns it (tests/test_compose_secrets.py).
+    assert "KIONGA_SANDBOX_TOKEN: ${KIONGA_SANDBOX_TOKEN:-${KIONGA_SECRETS_IN_OPENBAO?" in service
 
 
 @pytest.mark.parametrize("var", ["KIONGA_SANDBOX_TOKEN", "KIONGA_SANDBOX_IMAGES"])

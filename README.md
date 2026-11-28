@@ -118,6 +118,74 @@ Public deployments must use their own credentials. If a public database used the
 former default, rotate that role and update all of its clients through the deployment's
 secret-management process. Removing a default from Git does not revoke a password.
 
+### Secrets from OpenBao (Compose and single server)
+
+[OpenBao](https://openbao.org) (MPL-2.0) is bundled with every way to run Kionga.
+On Compose and on a single server it is one server on Raft storage with TLS from a
+private CA, never dev mode, with no published port. An OpenBao Agent logs in with
+AppRole (a `role-id` and a `secret-id` file, mode 600; Compose has no workload
+identity to log in with), reads only the KV paths it renders, and writes each
+secret to a file. Services read `<NAME>_FILE`.
+
+**Single server (`public-up.sh`, `vm/up.py`).** OpenBao is the default. The Agent
+writes every secret file into `secrets_directory` (owner root, group 65532, mode
+0640), and the installer's file checks decide whether the platform starts, as
+they do for files you deliver yourself. First start:
+
+```bash
+bash public-up.sh /etc/kionga/deployment.json   # starts OpenBao, then stops and prints the next two commands
+scripts/openbao-bootstrap.sh all --compose kionga-public --key-file KEYS \
+  --approle-dir /etc/kionga/openbao/approle --agent-path gateway --agent-path shared
+scripts/openbao-bootstrap.sh seed --compose kionga-public --key-file KEYS --from-dir DIR \
+  --generate shared/KIONGA_INTERNAL_TOKEN=hex:24 --generate gateway/KIONGA_CREDENTIAL_KEY=base64:32
+bash public-up.sh /etc/kionga/deployment.json
+```
+
+`KEYS` is a private file that receives the unseal keys and the root token; keep it
+off the server. `DIR` holds the values you choose, one file per secret at
+`DIR/<path>/<NAME>`: `gateway/DATABASE_URL`, `gateway/OIDC_CLIENT_SECRET`. Agent
+teams add `agent-designer/KIONGA_DESIGNER_RUNNER_TOKEN` and
+`tracing/{TRACE_PROXY_PROJECT_KEY,TRACE_PROXY_KEYS,LLM_UPSTREAM_API_KEY}`, sandboxes
+`sandbox/KIONGA_SANDBOX_TOKEN`, and each name in `secret_references.files` lives at
+`secret-references/<NAME>`. The message `public-up.sh` prints lists the exact paths
+for your deployment file. `python3 vm/up.py deployment.json --secrets-only` renders
+and checks the files without starting the platform. To deliver the files yourself
+instead, set `"secrets": {"provider": "files"}` in the deployment file; a
+deployment file written before OpenBao was bundled needs that line or the
+bootstrap above.
+
+**Compose (`compose.yaml`).** `make local-up SECRETS=openbao` turns on the
+`secrets` profile and `compose.secrets.yaml`; the choice is remembered in
+`.local-state/secrets-mode` (`SECRETS=local` goes back). It initializes, unseals
+and seeds OpenBao by itself and keeps the unseal keys in `.local-state/openbao`,
+which is right for a laptop only. OpenBao then owns the gateway's sign-in client
+secret, break-glass password and credential key, the sandbox token and the Agent
+Designer runner token (`python3 scripts/openbao_agent.py names`). A value for one
+of them in `.env` or the shell stops the start: each secret has one source. The
+other credentials (PostgreSQL, the object store, the internal token, workspace
+tokens, Langfuse) stay where they were, because at least one service that needs
+each can only read it from its environment. The legacy public overlay
+(`KIONGA_LEGACY_PUBLIC_DEPLOY=1 ./public-up.sh`) uses the same profile by default
+and prints the bootstrap commands; `KIONGA_SECRETS=env` keeps every secret in `.env`.
+
+**Day two.**
+
+- *Unseal.* OpenBao starts sealed after every restart of its container or the
+  host, and services that read its files wait. Run
+  `scripts/openbao-bootstrap.sh unseal --compose kionga-public --key-file KEYS`
+  (`--compose kionga` for `compose.yaml`), then `public-up.sh` again on a single
+  server.
+- *Rotate a secret.* `scripts/openbao-bootstrap.sh seed --compose PROJECT --key-file KEYS --rotate gateway/KIONGA_LOCAL_PASSWORD=hex:24`
+  (or `--from-dir DIR --overwrite`). The Agent rewrites the file within a minute
+  (`KIONGA_OPENBAO_RENDER_SECONDS`, or `secrets.openbao.render_interval_seconds`).
+  Services read secrets at start: recreate the reader (`docker compose up -d --force-recreate gateway`),
+  or run `public-up.sh` again on a single server.
+- *Rotate the Agent's login.* `scripts/openbao-bootstrap.sh approle --compose PROJECT --key-file KEYS --approle-dir DIR --agent-path ... --rotate-secret-id`,
+  then restart `openbao-agent`.
+- *Renew TLS.* The CA and certificate last five years and the CA key is not kept.
+  `scripts/openbao-bootstrap.sh tls --tls-dir DIR --renew`, restart `openbao` and
+  `openbao-agent`, then unseal.
+
 ### Sandboxes
 
 Agent team sandboxes run under gVisor (`runsc`) through `sandbox-manager`, which
@@ -164,7 +232,7 @@ name in the scope's `*_SECRET_REFS` allowlist.
 
 | Path | Where the values go |
 | --- | --- |
-| Single server | Files in `secrets_directory`, listed in `secret_references` in `deployment.json` |
+| Single server | Files in `secrets_directory`, listed in `secret_references` in `deployment.json`; with the bundled OpenBao, a field per name at `kionga/secret-references` |
 | Helm | One key per name in the Secret `secretReferences.secretName`, listed in `secretReferences.names`; ESO can create it from OpenBao |
 | Local Compose | `config/secrets/gateway.env`, one `NAME=value` per line |
 

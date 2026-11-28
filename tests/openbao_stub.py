@@ -1,10 +1,13 @@
-"""Stand-ins for the `bao` CLI and `kubectl` used by tests/test_openbao_bootstrap.py.
+"""Stand-ins for the `bao` CLI, `kubectl` and `docker compose` used by
+tests/test_openbao_bootstrap.py and tests/test_openbao_compose.py.
 
-The same file is installed twice on a temporary PATH: called as `bao` it emulates
-the OpenBao commands scripts/openbao-bootstrap.sh uses, keeping state in the
-JSON file named by BAO_STUB_STATE; called as `kubectl` it lists server pods,
+The same file is installed several times on a temporary PATH: called as `bao` it
+emulates the OpenBao commands scripts/openbao-bootstrap.sh uses, keeping state in
+the JSON file named by BAO_STUB_STATE; called as `kubectl` it lists server pods,
 answers waits and secret reads, and runs `exec ... -- CMD` locally so the
-in-pod `sh -c ... bao` wrapper reaches the stub `bao`. Every call is appended
+in-pod `sh -c ... bao` wrapper reaches the stub `bao`; called as `docker` it
+answers `compose -p PROJECT ps` and runs `compose -p PROJECT exec -T SERVICE CMD`
+the same way. Every call is appended
 to BAO_STUB_LOG as JSON: argv, the pod, whether a token was presented, and the
 size of stdin (never its content).
 """
@@ -69,6 +72,69 @@ def kubectl(argv):
         env.pop("BAO_TOKEN", None)
         return subprocess.run(command, env=env).returncode
     fail(f"kubectl stub: unsupported {argv}")
+
+
+def docker(argv):
+    log({"tool": "docker", "argv": argv})
+    args = list(argv)
+    if args[:1] != ["compose"]:
+        fail(f"docker stub: unsupported {argv}")
+    args = args[1:]
+    project = ""
+    while args and args[0] in ("-p", "-f"):
+        if args[0] == "-p":
+            project = args[1]
+        args = args[2:]
+    state = load()
+    if project != state.get("compose_project", "kionga"):
+        fail(f"no such project: {project}", 1)
+    running = state.get("running", state["pods"])
+    if args[:1] == ["ps"]:
+        print("\n".join(running))
+        return 0
+    if args[:2] == ["exec", "-T"]:
+        service, command = args[2], args[3:]
+        if service not in running:
+            fail(f"service \"{service}\" is not running", 1)
+        env = dict(os.environ, BAO_STUB_POD=service)
+        env.pop("BAO_TOKEN", None)
+        return subprocess.run(command, env=env).returncode
+    fail(f"docker stub: unsupported {argv}")
+
+
+def approle(state, words, flags, stdin):
+    """AppRole endpoints under auth/approle/role/NAME. Returns None when the path is not one."""
+    parts = words[1].split("/")
+    if parts[:3] != ["auth", "approle", "role"] or len(parts) < 4:
+        return None
+    name, rest = parts[3], parts[4:]
+    objects, ids = state["objects"], state.setdefault("secret_ids", {}).setdefault(name, {})
+    role_path = f"auth/approle/role/{name}"
+    if words[0] == "read" and rest == ["role-id"]:
+        if role_path not in objects:
+            fail(f"No value found at {words[1]}")
+        print(json.dumps({"data": {"role_id": f"role-id-of-{name}"}}))
+        return 0
+    if words[0] == "read" or rest == []:
+        return None  # the role itself: the generic read and write below
+    if role_path not in objects:
+        fail(f"Error: role {name} does not exist")
+    if rest == ["secret-id"]:
+        secret_id, accessor = "secret-id-" + secrets.token_hex(12), "accessor-" + secrets.token_hex(6)
+        ids[secret_id] = accessor
+        save(state)
+        print(json.dumps({"data": {"secret_id": secret_id, "secret_id_accessor": accessor, "secret_id_ttl": 0}}))
+        return 0
+    if rest == ["secret-id", "lookup"]:
+        if stdin in ids:
+            print(json.dumps({"data": {"secret_id_accessor": ids[stdin], "secret_id_ttl": 0}}))
+        return 0  # OpenBao answers an unknown secret-id with an empty success
+    if rest == ["secret-id-accessor", "destroy"]:
+        for secret_id in [s for s, accessor in ids.items() if accessor == stdin]:
+            del ids[secret_id]
+        save(state)
+        return 0
+    fail(f"bao stub: unsupported {words}")
 
 
 def parse_fields(items, stdin):
@@ -142,6 +208,10 @@ def bao(argv):
         table[path] = {"type": words[2], "options": {"version": version} if version else None}
         save(state)
         return 0
+    if words[:1] in (["read"], ["write"]):
+        handled = approle(state, words, flags, stdin)
+        if handled is not None:
+            return handled
     if words[:1] == ["read"]:
         path = words[1]
         if path not in objects:
@@ -150,7 +220,12 @@ def bao(argv):
         return 0
     if words[:1] == ["write"]:
         path, fields = words[1], parse_fields(words[2:], stdin)
-        if "/role/" in path:
+        if path.startswith("auth/approle/role/"):
+            fields["token_policies"] = fields["token_policies"].split(",")
+            for name in ("token_ttl", "token_max_ttl", "secret_id_ttl", "secret_id_num_uses", "token_num_uses"):
+                fields[name] = int(fields[name])
+            fields["bind_secret_id"] = fields["bind_secret_id"] == "true"
+        elif "/role/" in path:
             for name in ("bound_service_account_names", "bound_service_account_namespaces", "token_policies"):
                 fields[name] = fields[name].split(",")
             fields["token_ttl"] = int(fields["token_ttl"])
@@ -200,4 +275,4 @@ def bao(argv):
 
 if __name__ == "__main__":
     name = os.path.basename(sys.argv[0])
-    sys.exit(kubectl(sys.argv[1:]) if name == "kubectl" else bao(sys.argv[1:]))
+    sys.exit({"kubectl": kubectl, "docker": docker}.get(name, bao)(sys.argv[1:]))

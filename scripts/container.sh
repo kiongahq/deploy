@@ -18,22 +18,41 @@ if [[ "${1:-}" == compose && -f "$ROOT/.local-state/secrets.env" ]]; then
     [[ -n "${!BASH_REMATCH[1]:-}" ]] || export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
   done <"$ROOT/.local-state/secrets.env"
 fi
+# Secrets from OpenBao (make local-up SECRETS=openbao): every compose call on
+# compose.yaml also takes compose.secrets.yaml and the secrets profile, so make
+# langflow-up or make local-down never fall back to the variables it replaces.
+secrets_mode="${KIONGA_SECRETS:-}"
+if [[ -z "$secrets_mode" && -f "$ROOT/.local-state/secrets-mode" ]]; then
+  secrets_mode="$(cat "$ROOT/.local-state/secrets-mode")"
+fi
+base="" overlay=()
+if [[ "${1:-}" == compose && "${2:-}" == -f && -f "${3:-}" && "$(realpath "$3")" == "$ROOT/compose.yaml" ]]; then
+  base="$3"
+  shift 3
+  if [[ "$secrets_mode" == openbao ]]; then
+    overlay=(-f "$ROOT/compose.secrets.yaml")
+    export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}secrets"
+  fi
+fi
 case "$engine" in
-  docker) exec docker "$@" ;;
+  docker)
+    if [[ -n "$base" ]]; then
+      exec docker compose -f "$base" ${overlay[@]+"${overlay[@]}"} "$@"
+    fi
+    exec docker "$@"
+    ;;
   podman)
+    export PODMAN_COMPOSE_PROVIDER="${PODMAN_COMPOSE_PROVIDER:-docker-compose}"
+    export KIONGA_ENGINE_SOCKET="${KIONGA_ENGINE_SOCKET:-/run/podman/podman.sock}"
+    if [[ -n "$base" ]]; then
+      if [[ "${1:-}" == build ]]; then
+        shift
+        exec python3 "$ROOT/scripts/podman-build.py" "$base" "$ROOT/compose.podman.yaml" "$@"
+      fi
+      exec podman compose -f "$base" -f "$ROOT/compose.podman.yaml" ${overlay[@]+"${overlay[@]}"} "$@"
+    fi
     if [[ "${1:-}" == compose ]]; then
       shift
-      export PODMAN_COMPOSE_PROVIDER="${PODMAN_COMPOSE_PROVIDER:-docker-compose}"
-      export KIONGA_ENGINE_SOCKET="${KIONGA_ENGINE_SOCKET:-/run/podman/podman.sock}"
-      if [[ "${1:-}" == -f && -f "${2:-}" && "$(realpath "$2")" == "$ROOT/compose.yaml" ]]; then
-        base="$2"
-        shift 2
-        if [[ "${1:-}" == build ]]; then
-          shift
-          exec python3 "$ROOT/scripts/podman-build.py" "$base" "$ROOT/compose.podman.yaml" "$@"
-        fi
-        exec podman compose -f "$base" -f "$ROOT/compose.podman.yaml" "$@"
-      fi
       exec podman compose "$@"
     fi
     exec podman "$@"
