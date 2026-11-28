@@ -32,7 +32,7 @@ def test_the_compose_secrets_lane_runs_the_live_smoke_with_pinned_actions():
             assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", step["uses"]), step["uses"]
     smoke = (ROOT / "scripts/compose-secrets-smoke.sh").read_text()
     # The same code as make local-up SECRETS=openbao, run twice, then the gateway and a rotation.
-    assert smoke.count("ensure_openbao ||") == 2 and '[[ "$before" == "$after" ]]' in smoke
+    assert smoke.count("ensure_openbao ||") == 2 and '[[ "$before" != "$after" ]]' in smoke
     assert "--rotate gateway/KIONGA_LOCAL_PASSWORD" in smoke and "--force-recreate gateway" in smoke
 
 
