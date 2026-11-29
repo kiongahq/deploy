@@ -200,10 +200,36 @@ def test_existing_claim_is_used_and_not_created(tmp_path):
     assert volume == {"name": "rewrap", "persistentVolumeClaim": {"claimName": "rewrap-evidence"}}
 
 
-def test_job_name_stays_a_valid_name(tmp_path):
-    docs = render_chart(tmp_path, credentialRewrap={"enabled": True, "mode": "restore", "jobDir": "a" * 32})
-    name = job(docs)["metadata"]["name"]
-    assert len(name) <= 63 and not name.endswith("-")
+def render_release(tmp_path, release, credential_rewrap):
+    import subprocess
+    from test_production_deploy import helm_binary
+    values = example()
+    values["images"] = {name: f"registry/{name}@sha256:" + "a" * 64 for name in values["images"]}
+    values["credentialRewrap"] = credential_rewrap
+    file = tmp_path / "values.yaml"
+    file.write_text(yaml.safe_dump(values))
+    result = subprocess.run([helm_binary(), "template", release, str(ROOT / "helm/kionga"), "--namespace", "kionga-system",
+                             "-f", str(file)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return [d for d in yaml.safe_load_all(result.stdout) if d]
+
+
+def test_job_names_stay_valid_and_unique_per_mode_and_directory(tmp_path):
+    import re
+    release = "r" * 53  # Helm's longest release name
+    names = {}
+    for mode in ("dry-run", "apply", "restore", "report"):
+        for job_dir in ("a" * 32, "a" * 31 + "b", "run-1"):
+            docs = render_release(tmp_path, release, {"enabled": True, "mode": mode, "jobDir": job_dir})
+            built = job(docs)
+            name = built["metadata"]["name"]
+            assert len(name) <= 63 and re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", name), name
+            assert built["metadata"]["labels"]["kionga.dev/rewrap-mode"] == mode
+            assert built["metadata"]["labels"]["kionga.dev/rewrap-job-dir"] == job_dir
+            names[(mode, job_dir)] = name
+    assert len(set(names.values())) == len(names), "two runs share a Job name"
+    # Short names stay readable.
+    assert job(rewrap(tmp_path, "apply", "run-1"))["metadata"]["name"] == "kionga-rewrap-apply-run-1"
 
 
 @pytest.mark.parametrize("values, message", [

@@ -387,7 +387,9 @@ PersistentVolumeClaim. Each step is a `helm upgrade` with the same values plus:
 --set credentialRewrap.enabled=true,credentialRewrap.mode=restore,credentialRewrap.jobDir=2026-11-29-apply
 ```
 
-Follow a run with `kubectl -n kionga-system logs -f job/kionga-rewrap-<mode>-<jobDir>`.
+Follow a run with `kubectl -n kionga-system logs -f job/kionga-rewrap-<mode>-<jobDir>`
+(a long release name gets a hashed Job name instead: find it with
+`kubectl get jobs -l kionga.dev/rewrap-job-dir=<jobDir>`).
 `dry-run` and `apply` create `jobDir` and stop if it exists, so give each run a
 new one. `report` prints the directory listing and `report.md` from the claim
 with a shell image (default `applications.build.image`, pinned) and no network
@@ -397,7 +399,9 @@ copies the whole directory, snapshot included. The chart creates
 `<release>-credential-rewrap` (`storage.size`, `storage.storageClass`) unless
 `storage.existingClaim` names yours, and keeps it when the feature is turned off
 or the release is removed: delete it once no restore can be needed. Set
-`credentialRewrap.enabled=false` when done. `maxRows` and `maxBytes` raise the
+`credentialRewrap.enabled=false` when done: a Job's pod template cannot change,
+so an upgrade that changes the gateway image or configuration while a Job is
+rendered fails with `field is immutable`. `maxRows` and `maxBytes` raise the
 apply limits and need a gateway release with `--max-rows` and `--max-bytes`.
 
 ### Live-cluster lane
