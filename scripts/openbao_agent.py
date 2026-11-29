@@ -59,6 +59,21 @@ COMPOSE_SECRETS = (
 )
 
 
+# The user each reader runs as in compose.yaml (its image's user, pinned in
+# compose.yaml or compose.secrets.yaml). Each reader's tmpfs volume is owned by
+# root with this group, mode 2750 (setgid, so every rendered file takes the
+# group), and files are 0440: the reader's group can read its own files and no
+# other user in that container can. tests/test_compose_secrets.py holds the
+# Compose files to this table.
+READER_USERS = {
+    "gateway": "65532:65532",                # distroless nonroot
+    "dex": "1001:1001",                      # the dex image's user
+    "sandbox-manager": "0:0",                # root, every capability dropped
+    "agent-designer-runner": "65534:65534",  # nobody (python slim)
+}
+COMPOSE_PERMS = "0440"
+
+
 def compose_entries():
     return [Entry(f"{service}/{name}", secret.path, secret.key)
             for secret in COMPOSE_SECRETS for service, name in sorted(secret.readers.items())]
@@ -167,9 +182,8 @@ def main():
         commands.add_parser(name)
     args = parser.parse_args()
     if args.command == "render":
-        # Each service mounts only its own directory, so a file is world-readable
-        # inside a volume that one service and the Agent can see.
-        write_agent_files(args.out, compose_entries(), "0444", args.interval)
+        # Owner root (the Agent), group the reader's (the setgid volume), 0440.
+        write_agent_files(args.out, compose_entries(), COMPOSE_PERMS, args.interval)
     else:
         print("\n".join({"paths": compose_paths, "names": compose_names, "seeds": compose_seeds}[args.command]()))
 
