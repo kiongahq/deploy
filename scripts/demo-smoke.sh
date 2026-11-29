@@ -26,10 +26,15 @@ else
   gateway_auth=(-H "Cookie: $login_cookie")
 fi
 # Only the gateway receives platform credentials; downstream service probes do not.
+# The gateway answers 415 to any API body not declared as JSON (curl -d defaults
+# to a form body), so every gateway call names its body type.
 curl() {
   local arg
   for arg in "$@"; do
-    if [[ "$arg" == "$GATEWAY/"* ]]; then command curl "${gateway_auth[@]}" "$@"; return; fi
+    if [[ "$arg" == "$GATEWAY/"* ]]; then
+      command curl "${gateway_auth[@]}" -H "Content-Type: application/json" "$@"
+      return
+    fi
   done
   command curl "$@"
 }
