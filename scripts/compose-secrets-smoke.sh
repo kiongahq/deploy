@@ -129,13 +129,19 @@ fi
 # init on an initialized server runs ps and exec and changes nothing.
 mkdir -p "$WORK/scripts"
 cp "$ROOT/scripts/container.sh" "$WORK/scripts/container.sh"
+# Output is captured first: grep -q would stop reading early and, with pipefail,
+# turn the bootstrap's SIGPIPE into a failure.
+by_name() { # by_name DIR ARGS...: the bootstrap from DIR with a clean environment
+  local dir="$1"
+  shift
+  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" KIONGA_COMPOSE="bash $WORK/scripts/container.sh compose" \
+      bash "$ROOT/scripts/openbao-bootstrap.sh" "$@" 2>&1 )
+}
 for dir in "$ROOT" "$WORK"; do
-  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" KIONGA_COMPOSE="bash $WORK/scripts/container.sh compose" \
-      bash "$ROOT/scripts/openbao-bootstrap.sh" status --compose kionga ) | grep -qx 'openbao initialized=true sealed=false' ||
-    smoke_fail "the bootstrap could not reach the project by name alone from $dir"
-  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" KIONGA_COMPOSE="bash $WORK/scripts/container.sh compose" \
-      bash "$ROOT/scripts/openbao-bootstrap.sh" init --compose kionga --key-file "$KEY_FILE" ) 2>&1 | grep -q 'already initialized' ||
-    smoke_fail "init could not reach the project by name alone from $dir"
+  out="$(by_name "$dir" status --compose kionga)" || smoke_fail "status by project name failed from $dir: $out"
+  [[ "$out" == *"openbao initialized=true sealed=false"* ]] || smoke_fail "status by project name from $dir said: $out"
+  out="$(by_name "$dir" init --compose kionga --key-file "$KEY_FILE")" || smoke_fail "init by project name failed from $dir: $out"
+  [[ "$out" == *"already initialized"* && "$out" == *"openbao is unsealed"* ]] || smoke_fail "init by project name from $dir said: $out"
 done
 echo "the bootstrap reaches a Compose project by name alone, reading no Compose file"
 before="$(fingerprint)" || exit 1
