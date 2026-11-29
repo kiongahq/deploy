@@ -95,6 +95,11 @@ def test_openbao_and_its_agent_are_confined_and_off_by_default():
     assert compose["volumes"]["openbao-data"] is None  # a named volume on disk: Raft storage
     entrypoint = (ROOT / "config/openbao/server-entrypoint.sh").read_text()
     assert "exec su-exec openbao bao server -config=/etc/openbao/server.hcl" in entrypoint
+    # Restoring a snapshot spools it to TMPDIR: the data volume, not the 16 MiB /tmp.
+    exec_at = entrypoint.index("exec su-exec")
+    assert "mkdir -p /openbao/data/.tmp" in entrypoint[:exec_at]
+    assert "TMPDIR=/openbao/data/.tmp\nexport TMPDIR" in entrypoint[:exec_at]
+    assert entrypoint.index("mkdir -p /openbao/data/.tmp") < entrypoint.index("chown -R openbao:openbao /run/openbao /openbao/data")
 
 
 def test_each_reader_gets_its_own_tmpfs_volume_and_only_that():

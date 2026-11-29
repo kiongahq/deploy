@@ -12,6 +12,10 @@
 #      that only the rendered file holds.
 #   4. A value rotated in KV is re-rendered within the render interval, and the
 #      recreated gateway takes the new value and refuses the old one.
+#   5. `openbao-bootstrap.sh snapshot` streams a snapshot larger than the
+#      server's 16 MiB /tmp to a mode-600 host file and never overwrites one;
+#      `restore` refuses without --confirm-restore, and with it brings back a KV
+#      value rotated after the snapshot.
 # It needs a container engine and the platform checkout under KIONGA_SRC. Secret
 # values never reach stdout, stderr or an argument: they are compared as hashes,
 # and the one value a login needs travels through a mode-600 file.
@@ -76,6 +80,15 @@ fingerprint() {
   find "$OPENBAO_STATE" -type f ! -name '*.new' | LC_ALL=C sort | while IFS= read -r path; do
     printf 'file/%s %s %s\n' "${path#"$OPENBAO_STATE"/}" "$(stat -c %a "$path")" "$(sha <"$path")"
   done
+}
+
+# bulk_write PATH BYTES: incompressible filler (base64 of BYTES random bytes)
+# written to kionga/PATH, the value on stdin after the token.
+bulk_write() {
+  { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["root_token"])' "$KEY_FILE"
+    openssl rand -base64 "$2" | tr -d '\n'; } |
+    compose exec -T openbao sh -c 'IFS= read -r t; BAO_TOKEN="$t"; export BAO_TOKEN; exec bao "$@"' sh \
+      kv put -mount=kionga "$1" "blob=-" >/dev/null
 }
 
 file_hash() { compose exec -T openbao-agent cat "/run/kionga/secrets/$1" | sha; }
@@ -211,5 +224,38 @@ wait_ready
 [[ "$(login "$WORK/old-password")" == refused ]] || smoke_fail "the recreated gateway still accepts the old password"
 echo "the recreated gateway takes the rotated value and refuses the old one"
 rm -f "$password" "$WORK/old-password"
+
+step "Snapshot to the host and restore"
+# Raft caps one entry at 1 MiB: 26 values of 512 KiB random bytes (about 680 KiB
+# of base64 each) make the snapshot larger than the 16 MiB /tmp tmpfs that
+# `bao operator raft snapshot save /tmp/...` was limited by.
+for i in $(seq 1 26); do
+  bulk_write "smoke-bulk/$i" 524288 || smoke_fail "could not write filler $i"
+done
+snapshot="$WORK/openbao.snap"
+bootstrap_cmd() { bash "$ROOT/scripts/openbao-bootstrap.sh" "$@" --compose kionga --key-file "$KEY_FILE"; }
+bootstrap_cmd snapshot --snapshot-file "$snapshot" || smoke_fail "snapshot failed"
+size="$(stat -c %s "$snapshot")"
+[[ "$(stat -c %a "$snapshot")" == 600 ]] || smoke_fail "the snapshot is not mode 600"
+((size > 16 * 1024 * 1024)) || smoke_fail "the snapshot is $size bytes; the filler should make it larger than 16 MiB"
+[[ "$(head -c 2 "$snapshot" | od -An -tx1 | tr -d ' \n')" == 1f8b ]] || smoke_fail "the snapshot is not a gzip archive"
+echo "snapshot of $size bytes streamed to the host (mode 600); it could not have fit the server's 16 MiB /tmp"
+if bootstrap_cmd snapshot --snapshot-file "$snapshot" 2>/dev/null; then
+  smoke_fail "snapshot overwrote an existing file"
+fi
+[[ "$(stat -c %s "$snapshot")" == "$size" ]] || smoke_fail "a refused snapshot changed the existing file"
+before_restore="$(kv_hash gateway KIONGA_LOCAL_PASSWORD)"
+bash "$ROOT/scripts/openbao-bootstrap.sh" seed --compose kionga --key-file "$KEY_FILE" \
+  --rotate gateway/KIONGA_LOCAL_PASSWORD=hex:24
+[[ "$(kv_hash gateway KIONGA_LOCAL_PASSWORD)" != "$before_restore" ]] || smoke_fail "the rotation wrote the same value"
+if bootstrap_cmd restore --snapshot-file "$snapshot" 2>/dev/null; then
+  smoke_fail "restore ran without --confirm-restore"
+fi
+bootstrap_cmd restore --snapshot-file "$snapshot" --confirm-restore || smoke_fail "restore failed"
+bash "$ROOT/scripts/openbao-bootstrap.sh" status --compose kionga | grep -qx 'openbao initialized=true sealed=false' ||
+  smoke_fail "OpenBao is not unsealed after the restore"
+[[ "$(kv_hash gateway KIONGA_LOCAL_PASSWORD)" == "$before_restore" ]] || smoke_fail "restore did not bring back the value from the snapshot"
+echo "restore refused without --confirm-restore, then brought back the value rotated after the snapshot"
+rm -f "$snapshot"
 
 step "compose-secrets smoke: ok"

@@ -88,7 +88,8 @@ jobs:
   # The Compose secrets profile on a real engine: OpenBao (Raft, TLS) and its
   # Agent come up, the bootstrap runs twice and the second run changes nothing,
   # the gateway starts from Agent-rendered files, and a value rotated in KV is
-  # re-rendered and taken by the recreated gateway (scripts/compose-secrets-smoke.sh).
+  # re-rendered and taken by the recreated gateway, and a snapshot larger than the
+  # server's /tmp streams to the host and restores (scripts/compose-secrets-smoke.sh).
   # The gateway's OpenBao transit keyring is not in a platform release yet and
   # stays off here.
   compose-secrets:

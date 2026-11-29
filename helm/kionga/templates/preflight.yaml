@@ -68,6 +68,13 @@ preflight.enforceOffline is set, in which case the API groups come from
 {{- fail (printf "preflight: applications.tls.clusterIssuer names ClusterIssuer %s, which does not exist. Create a DNS-01 ClusterIssuer for *.%s first." .Values.applications.tls.clusterIssuer .Values.applications.baseDomain) }}
 {{- end }}
 {{- end }}
+{{- $rw := .Values.credentialRewrap }}
+{{- if and $live $rw.enabled (or $rw.storage.existingClaim (has $rw.mode (list "restore" "report"))) }}
+{{- $claim := default (printf "%s-credential-rewrap" .Release.Name) $rw.storage.existingClaim }}
+{{- if empty (lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claim) }}
+{{- fail (printf "preflight: credentialRewrap.mode=%s reads PersistentVolumeClaim %s, which does not exist in %s. %s" $rw.mode $claim .Release.Namespace (ternary "Create it, or clear credentialRewrap.storage.existingClaim." "Run dry-run or apply first; they create it." (not (empty $rw.storage.existingClaim)))) }}
+{{- end }}
+{{- end }}
 {{- if and $live .Values.applications.enabled (not .Values.applications.tls.clusterIssuer) }}
 {{- range $namespace := list .Release.Namespace .Values.workspaceNamespace }}
 {{- if and (not (empty (lookup "v1" "Namespace" "" $namespace))) (empty (lookup "v1" "Secret" $namespace $.Values.applications.tls.secretName)) }}
