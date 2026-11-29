@@ -121,15 +121,21 @@ if compose exec -T openbao sh -c 'ps -o args 2>/dev/null || cat /proc/1/cmdline'
   smoke_fail "OpenBao runs in dev mode"
 fi
 # vm/up.py and the commands it prints reach the single-server stack the same way:
-# `docker compose -p PROJECT exec|ps`, with no Compose file. Prove that reads no
-# file: from the repository root an unset POSTGRES_PASSWORD would stop any
-# command that loaded compose.yaml, and the scratch directory has no file at all.
+# `compose -p PROJECT exec` and `compose -p PROJECT ps`, with no Compose file.
+# Prove that reads no file: the engine wrapper runs from a copy with no
+# .local-state (so it exports no generated secret), with a clean environment,
+# from the repository root, where loading compose.yaml would stop on the unset
+# POSTGRES_PASSWORD, and from a directory with no Compose file. status runs exec;
+# init on an initialized server runs ps and exec and changes nothing.
+mkdir -p "$WORK/scripts"
+cp "$ROOT/scripts/container.sh" "$WORK/scripts/container.sh"
 for dir in "$ROOT" "$WORK"; do
-  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" KIONGA_COMPOSE="docker compose" \
+  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" KIONGA_COMPOSE="bash $WORK/scripts/container.sh compose" \
       bash "$ROOT/scripts/openbao-bootstrap.sh" status --compose kionga ) | grep -qx 'openbao initialized=true sealed=false' ||
     smoke_fail "the bootstrap could not reach the project by name alone from $dir"
-  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" docker compose -p kionga ps --status running --services ) | grep -qx openbao ||
-    smoke_fail "compose ps could not list the project by name alone from $dir"
+  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" KIONGA_COMPOSE="bash $WORK/scripts/container.sh compose" \
+      bash "$ROOT/scripts/openbao-bootstrap.sh" init --compose kionga --key-file "$KEY_FILE" ) 2>&1 | grep -q 'already initialized' ||
+    smoke_fail "init could not reach the project by name alone from $dir"
 done
 echo "the bootstrap reaches a Compose project by name alone, reading no Compose file"
 before="$(fingerprint)" || exit 1
