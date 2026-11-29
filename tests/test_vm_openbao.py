@@ -1,4 +1,4 @@
-"""The single-server install with the bundled OpenBao, its default: vm/up.py starts
+"""The single-server install with the bundled OpenBao, the default for new installs: vm/up.py starts
 OpenBao and its Agent, the Agent fills secrets_directory, and the file checks that
 gate files an operator delivers gate these too. Nothing created the files before:
 the install expected them in /run/kionga/secrets and stopped when they were missing.
@@ -292,7 +292,9 @@ def test_secrets_only_renders_checks_and_stops(tmp_path, monkeypatch, capsys):
     logged_in(data)
     engine = Engine(monkeypatch, data)
     run_main(monkeypatch, path, "--secrets-only")
-    assert "OpenBao rendered and the installer accepted: DATABASE_URL" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"OpenBao rendered and the installer accepted {len(vm.secret_names(data))} secret files" in out
+    assert "DATABASE_URL" not in out
     assert engine.ran("--no-deps openbao-agent") and not engine.ran("--no-deps gateway")
     (tmp_path / "files").mkdir()
     path, _ = vm_inputs(tmp_path / "files")
