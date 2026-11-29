@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
-# Bootstrap OpenBao for Kionga after helm/prerequisites/install.sh. Every step
-# reads the current state first, so running it again changes nothing.
+# Bootstrap OpenBao for Kionga: on Kubernetes after helm/prerequisites/install.sh,
+# or the bundled server of a Compose or single-server install (--compose). Every
+# step reads the current state first, so running it again changes nothing.
 #
 # Usage: scripts/openbao-bootstrap.sh COMMAND [options]
 #   all         init (with --key-file), unseal, configure; then ca with --ca-out
 #   init        initialize once with Shamir shares and unseal every server
 #   unseal      unseal every sealed server with the shares in --key-file
 #   configure   KV v2 at kionga/, transit key kionga-credential, Kubernetes auth,
-#               one policy and role per consumer, optional database engine
+#               one policy and role per consumer, optional database engine.
+#               With --compose: KV, the transit key and approle; no Kubernetes auth
+#   approle     AppRole login for the OpenBao Agent: a policy that reads only
+#               the --agent-path paths, one role, and with --approle-dir the
+#               role-id and secret-id files (mode 600)
 #   seed        write platform secrets into KV from files or random values
+#   tls         a private CA and a server certificate in --tls-dir, made once
+#               with openssl; the CA key is deleted after signing
 #   ca          write the OpenBao CA certificate (public) to --ca-out
 #   reload-tls  make every server reread its certificate (no sealing)
 #   status      print each server's initialized and sealed state
 #
 # Common options:
+#   --compose PROJECT          the openbao service of this Compose project
+#                              (kionga for compose.yaml, kionga-public for the
+#                              single-server install) instead of Kubernetes
+#   --service NAME             that Compose service (default openbao)
 #   --kube-context CTX         kubectl context
 #   --namespace NS             OpenBao namespace (default openbao)
 #   --release NAME             Kionga Helm release (default kionga)
@@ -35,6 +46,15 @@
 #     --database-admin-user NAME --database-admin-password-file F
 #     --database-group-role ROLE      role the generated users join (default kionga)
 #   --ca-out FILE              where ca writes the CA certificate
+# approle options:
+#   --agent-path PATH          a KV path under kionga/ the Agent renders; repeat
+#   --approle-dir DIR          role-id and secret-id are written here once; a
+#                              secret-id OpenBao no longer knows is replaced
+#   --rotate-secret-id         write a new secret-id and destroy the old one
+# tls options:
+#   --tls-dir DIR              ca.crt, tls.crt and tls.key (mode 600)
+#   --tls-name NAME            extra DNS name in the certificate; repeat
+#   --renew                    replace an existing CA and certificate
 # seed options:
 #   --from-dir DIR             DIR/<path>/<KEY> files become kionga/<path> KEY
 #   --generate PATH/KEY=hex:N|base64:N   random value when the key is absent
@@ -48,13 +68,13 @@ set -euo pipefail
 me="openbao-bootstrap"
 die() { echo "$me: $*" >&2; exit 1; }
 log() { echo "$me: $*" >&2; }
-usage() { sed -n '2,46p' "$0"; }
+usage() { sed -n '2,65p' "$0"; }
 
 command="${1:-}"
 [[ -n "$command" ]] || { usage; exit 2; }
 shift
 case "$command" in
-  all|init|unseal|configure|seed|ca|reload-tls|status) ;;
+  all|init|unseal|configure|approle|seed|tls|ca|reload-tls|status) ;;
   -h|--help|help) usage; exit 0 ;;
   *) echo "$me: unknown command $command" >&2; usage >&2; exit 2 ;;
 esac
@@ -66,6 +86,8 @@ with_database=0 db_url="" db_admin_user="" db_admin_password_file="" db_group_ro
 from_dir="" overwrite=0 generate=() rotate=()
 kv_mount="kionga" transit_mount="transit" transit_key="kionga-credential" auth_mount="kubernetes"
 db_mount="database" db_config="kionga-postgres"
+compose_project="" compose_service="openbao" approle_mount="approle" approle_dir="" agent_paths=() rotate_secret_id=0
+tls_dir="" tls_names=() renew_tls=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -93,6 +115,14 @@ while [[ $# -gt 0 ]]; do
     --generate) generate+=("$2"); shift 2 ;;
     --rotate) rotate+=("$2"); shift 2 ;;
     --overwrite) overwrite=1; shift ;;
+    --compose) compose_project="$2"; shift 2 ;;
+    --service) compose_service="$2"; shift 2 ;;
+    --agent-path) agent_paths+=("$2"); shift 2 ;;
+    --approle-dir) approle_dir="$2"; shift 2 ;;
+    --rotate-secret-id) rotate_secret_id=1; shift ;;
+    --tls-dir) tls_dir="$2"; shift 2 ;;
+    --tls-name) tls_names+=("$2"); shift 2 ;;
+    --renew) renew_tls=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$me: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -114,14 +144,34 @@ if [[ -z "$addr" && ( -n "$kube_ca_file" || -n "$reviewer_jwt_file" ) ]]; then
   die "--kubernetes-ca-file and --token-reviewer-jwt-file are for an OpenBao outside the cluster (--addr)"
 fi
 
+if [[ -n "$compose_project" ]]; then
+  [[ -z "$addr" ]] || die "--compose and --addr name two different OpenBao servers; pass one"
+  [[ "$compose_project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--compose takes a Compose project name"
+  [[ "$compose_service" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--service takes a Compose service name"
+fi
+
 command -v python3 >/dev/null || die "python3 is required"
-if [[ -n "$addr" ]]; then
+# tls only runs openssl; every other command talks to an OpenBao.
+if [[ "$command" == tls ]]; then
+  :
+elif [[ -n "$addr" ]]; then
   command -v bao >/dev/null || die "bao (the OpenBao CLI) is required with --addr"
-else
+elif [[ -z "$compose_project" ]]; then
   command -v kubectl >/dev/null || die "kubectl is required"
 fi
 kube=(kubectl)
 [[ -n "$context" ]] && kube+=(--context "$context")
+# The Compose command: the repository's engine selection (scripts/container.sh),
+# or KIONGA_COMPOSE, for example "docker compose".
+compose=()
+if [[ -n "$compose_project" ]]; then
+  if [[ -n "${KIONGA_COMPOSE:-}" ]]; then
+    read -r -a compose <<<"$KIONGA_COMPOSE"
+  else
+    compose=(bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/container.sh" compose)
+  fi
+  compose+=(-p "$compose_project")
+fi
 
 # Consumers. Each gets one policy and one Kubernetes auth role.
 platform_sa="$release-openbao-reader"
@@ -171,6 +221,20 @@ elif cmd == "root-token":
 elif cmd == "private":
     mode = os.stat(args[0]).st_mode
     sys.exit(0 if not mode & (stat.S_IRWXG | stat.S_IRWXO) else 1)
+elif cmd == "save":
+    # save FILE [PATH...]: stdin (or one field of the JSON on stdin) becomes
+    # FILE, mode 600, written beside it and moved into place.
+    text = sys.stdin.read()
+    if args[1:]:
+        text = walk(json.loads(text), args[1:])
+        if not isinstance(text, str) or not text:
+            sys.exit(3)
+    temporary = args[0] + ".new"
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w") as out:
+        out.write(text)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, args[0])
 elif cmd == "same":
     # same FIELD=JSON...: stdin is a read response; compare data fields.
     # A dotted FIELD reaches into a nested object.
@@ -207,6 +271,10 @@ load_token() {
 }
 
 server_pods() {
+  if [[ -n "$compose_project" ]]; then
+    printf '%s\n' "$compose_service"
+    return
+  fi
   "${kube[@]}" -n "$namespace" get pods -l app.kubernetes.io/name=openbao,component=server \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort
 }
@@ -215,6 +283,8 @@ target=""
 pick_target() {
   if [[ -n "$addr" ]]; then
     target=""
+  elif [[ -n "$compose_project" ]]; then
+    target="$compose_service"
   else
     target="$(server_pods | head -n 1)"
     [[ -n "$target" ]] || die "no OpenBao server pods in namespace $namespace; run helm/prerequisites/install.sh first"
@@ -222,12 +292,16 @@ pick_target() {
 }
 
 # bao_in POD ARGS...: run the bao CLI with stdin as the payload. In the cluster
-# it runs inside the server pod; the token travels as the first stdin line.
+# it runs inside the server pod, and with --compose inside the service's
+# container; the token travels as the first stdin line.
 bao_in() {
   local pod="$1"
   shift
   if [[ -n "$addr" ]]; then
     BAO_ADDR="$addr" BAO_TOKEN="$token" bao "$@"
+  elif [[ -n "$compose_project" ]]; then
+    { printf '%s\n' "$token"; cat; } | "${compose[@]}" exec -T "$pod" \
+      sh -c 'IFS= read -r t; if [ -n "$t" ]; then BAO_TOKEN="$t"; export BAO_TOKEN; fi; exec bao "$@"' sh "$@"
   else
     { printf '%s\n' "$token"; cat; } | "${kube[@]}" -n "$namespace" exec -i "$pod" -c openbao -- \
       sh -c 'IFS= read -r t; if [ -n "$t" ]; then BAO_TOKEN="$t"; export BAO_TOKEN; fi; exec bao "$@"' sh "$@"
@@ -264,6 +338,13 @@ seal_state() { # seal_state POD -> "initialized sealed"
 # servers are never Ready, so this waits for Running, not Ready.
 wait_running() {
   local want running deadline=$((SECONDS + ${OPENBAO_BOOTSTRAP_WAIT_SECONDS:-300}))
+  if [[ -n "$compose_project" ]]; then
+    while ! "${compose[@]}" ps --status running --services 2>/dev/null | grep -Fxq "$compose_service"; do
+      (( SECONDS < deadline )) || die "the $compose_service service of Compose project $compose_project is not running; start it first"
+      sleep "${OPENBAO_BOOTSTRAP_POLL_SECONDS:-3}"
+    done
+    return 0
+  fi
   want="$("${kube[@]}" -n "$namespace" get statefulset openbao -o jsonpath='{.spec.replicas}')" \
     || die "no OpenBao StatefulSet in namespace $namespace; run helm/prerequisites/install.sh first"
   while true; do
@@ -333,6 +414,9 @@ cmd_unseal() {
       [[ "${state##* }" == false ]] && break
       log "$pod is still sealed (attempt $attempt); retrying while it joins the cluster"
     done
+    if [[ "${state##* }" != false && -n "$compose_project" ]]; then
+      die "$pod stayed sealed after 6 attempts; check the logs of the $pod service in Compose project $compose_project"
+    fi
     [[ "${state##* }" == false ]] || die "$pod stayed sealed after 6 attempts; check: kubectl -n $namespace logs $pod"
     log "$pod unsealed"
   done < <(server_pods)
@@ -481,6 +565,163 @@ ensure_database() {
   fi
 }
 
+# approle ---------------------------------------------------------------------
+# Compose has no workload identity to log in with, so the Agent uses AppRole: a
+# role-id and a secret-id in two private files. Its token reads the listed KV
+# paths and nothing else, lives one hour, and the secret-id can be replaced
+# without touching the role.
+
+policy_agent() {
+  echo "# The OpenBao Agent of a Compose or single-server install: read the secrets it renders, nothing else."
+  local p
+  for p in "${agent_paths[@]}"; do
+    printf 'path "%s/data/%s" {\n  capabilities = ["read"]\n}\n' "$kv_mount" "$p"
+  done
+}
+
+ensure_approle_role() { # ensure_approle_role NAME POLICY
+  local name="$1" policy="$2" current
+  current="$(read_or_missing "$target" "auth/$approle_mount/role/$name")"
+  if [[ -n "$current" ]] && printf '%s' "$current" | py same "token_policies=[\"$policy\"]" "token_ttl=3600" "token_max_ttl=86400" \
+      "secret_id_ttl=0" "secret_id_num_uses=0" "token_num_uses=0" "bind_secret_id=true"; then
+    log "role $name is current"
+    return
+  fi
+  bao_q "$target" write "auth/$approle_mount/role/$name" token_policies="$policy" token_ttl=3600 token_max_ttl=86400 \
+    secret_id_ttl=0 secret_id_num_uses=0 token_num_uses=0 bind_secret_id=true >/dev/null
+  log "role $name written (AppRole, policy $policy)"
+}
+
+# secret_id_known ROLE FILE: OpenBao still accepts the secret-id in FILE. The
+# value goes from the file to stdin and never through a variable or an argument.
+secret_id_known() {
+  local out
+  out="$(bao_in "$target" write -format=json "auth/$approle_mount/role/$1/secret-id/lookup" secret_id=- <"$2" 2>/dev/null)" || return 1
+  [[ -n "$(printf '%s' "$out" | py get data secret_id_accessor 2>/dev/null || true)" ]]
+}
+
+ensure_approle_files() { # ensure_approle_files ROLE
+  local role="$1" role_id_file="$approle_dir/role-id" secret_id_file="$approle_dir/secret-id" accessor_file="$approle_dir/secret-id-accessor"
+  local role_id old_accessor="" out
+  if [[ ! -d "$approle_dir" ]]; then
+    ( umask 077; mkdir -p "$approle_dir" ) || die "could not create $approle_dir"
+  fi
+  role_id="$(bao_q "$target" read -format=json "auth/$approle_mount/role/$role/role-id" | py get data role_id)"
+  [[ -n "$role_id" ]] || die "OpenBao returned no role-id for $role"
+  if [[ -f "$role_id_file" && "$(cat "$role_id_file")" == "$role_id" ]]; then
+    py private "$role_id_file" || die "$role_id_file is readable by group or others; chmod 600 it"
+    log "$role_id_file is current"
+  else
+    printf '%s' "$role_id" | py save "$role_id_file"
+    log "role-id written to $role_id_file (mode 600)"
+  fi
+  if [[ -s "$secret_id_file" ]]; then
+    py private "$secret_id_file" || die "$secret_id_file is readable by group or others; chmod 600 it"
+    if [[ $rotate_secret_id -eq 0 ]] && secret_id_known "$role" "$secret_id_file"; then
+      log "$secret_id_file is current"
+      return
+    fi
+    [[ -f "$accessor_file" ]] && old_accessor="$(cat "$accessor_file")"
+    [[ $rotate_secret_id -eq 1 ]] || { log "OpenBao does not know the secret-id in $secret_id_file; writing a new one"; old_accessor=""; }
+  fi
+  out="$(bao_q "$target" write -f -format=json "auth/$approle_mount/role/$role/secret-id")" || die "could not create a secret-id for $role"
+  printf '%s' "$out" | py save "$secret_id_file" data secret_id
+  printf '%s' "$out" | py save "$accessor_file" data secret_id_accessor
+  out=""
+  log "secret-id written to $secret_id_file (mode 600)"
+  if [[ -n "$old_accessor" ]]; then
+    printf '%s' "$old_accessor" | bao_in "$target" write "auth/$approle_mount/role/$role/secret-id-accessor/destroy" secret_id_accessor=- >/dev/null
+    log "the previous secret-id is destroyed; restart the Agent so it logs in with the new one"
+  fi
+}
+
+ensure_approle() {
+  [[ ${#agent_paths[@]} -gt 0 ]] || die "approle needs --agent-path for each KV path the Agent renders, for example --agent-path gateway"
+  local p
+  for p in "${agent_paths[@]}"; do
+    valid_path "$p" || die "invalid KV path $p"
+  done
+  ensure_mount auth "$approle_mount" approle
+  ensure_policy "$release-agent-read" "$(policy_agent)"
+  ensure_approle_role "$release-agent" "$release-agent-read"
+  if [[ -n "$approle_dir" ]]; then
+    ensure_approle_files "$release-agent"
+  else
+    log "no --approle-dir: the role exists, but no role-id or secret-id file was written"
+  fi
+}
+
+cmd_approle() {
+  load_token
+  pick_target
+  require_unsealed
+  ensure_approle
+}
+
+# tls -------------------------------------------------------------------------
+# A private CA for the bundled server. The CA key is deleted once the server
+# certificate is signed, so nothing can mint another certificate under this CA;
+# to replace them, run tls --renew and restart OpenBao and the Agent.
+
+cmd_tls() {
+  [[ -n "$tls_dir" ]] || die "tls needs --tls-dir DIR"
+  command -v openssl >/dev/null || die "openssl is required"
+  local name names="DNS:$compose_service,DNS:localhost,IP:127.0.0.1" work days="${OPENBAO_TLS_DAYS:-1825}"
+  [[ "$days" =~ ^[0-9]+$ ]] && (( days >= 1 )) || die "OPENBAO_TLS_DAYS must be a number of days"
+  for name in "${tls_names[@]+"${tls_names[@]}"}"; do
+    [[ "$name" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || die "--tls-name takes a DNS name"
+    names+=",DNS:$name"
+  done
+  if [[ -s "$tls_dir/ca.crt" && -s "$tls_dir/tls.crt" && -s "$tls_dir/tls.key" && $renew_tls -eq 0 ]]; then
+    py private "$tls_dir/tls.key" || die "$tls_dir/tls.key is readable by group or others; chmod 600 it"
+    if openssl x509 -checkend $((30 * 86400)) -noout -in "$tls_dir/tls.crt" >/dev/null 2>&1; then
+      log "$tls_dir holds a CA and a certificate; kept"
+    else
+      log "the certificate in $tls_dir expires within 30 days: run tls --renew, restart OpenBao and the Agent, then unseal"
+    fi
+    return 0
+  fi
+  if [[ -e "$tls_dir/ca.crt" || -e "$tls_dir/tls.crt" || -e "$tls_dir/tls.key" ]] && [[ $renew_tls -eq 0 ]]; then
+    die "$tls_dir holds part of a CA and certificate; inspect it, or replace all three with tls --renew"
+  fi
+  ( umask 077; mkdir -p "$tls_dir" ) || die "could not create $tls_dir"
+  work="$(umask 077; mktemp -d "$tls_dir/.new.XXXXXX")" || die "could not write to $tls_dir"
+  (
+    umask 077
+    cd "$work"
+    cat >openssl.cnf <<CNF
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = Kionga OpenBao
+[ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign
+subjectKeyIdentifier = hash
+[server]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = $names
+CNF
+    openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+    openssl req -x509 -new -key ca.key -sha256 -days "$days" -config openssl.cnf -subj "/CN=Kionga OpenBao CA" -extensions ca -out ca.crt
+    openssl ecparam -name prime256v1 -genkey -noout -out tls.key
+    openssl req -new -key tls.key -config openssl.cnf -subj "/CN=$compose_service" -out tls.csr
+    openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 -days "$days" \
+      -extfile openssl.cnf -extensions server -out tls.crt
+  ) >/dev/null 2>&1 || { rm -f "$work"/*; rmdir "$work"; die "openssl could not create the CA and certificate"; }
+  chmod 600 "$work/tls.key"
+  chmod 644 "$work/ca.crt" "$work/tls.crt"
+  mv "$work/tls.key" "$tls_dir/tls.key"
+  mv "$work/tls.crt" "$tls_dir/tls.crt"
+  mv "$work/ca.crt" "$tls_dir/ca.crt"
+  rm -f "$work/ca.key" "$work/ca.srl" "$work/tls.csr" "$work/openssl.cnf"
+  rmdir "$work"
+  log "CA and server certificate written to $tls_dir (valid $days days, names $names); the CA key is deleted"
+}
+
 require_unsealed() {
   [[ -n "$addr" ]] && return 0
   local state
@@ -498,6 +739,12 @@ cmd_configure() {
   [[ "$version" == 2 ]] || die "$kv_mount/ is KV version ${version:-1}; Kionga needs KV v2"
   ensure_mount secrets "$transit_mount" transit
   ensure_transit_key
+  if [[ -n "$compose_project" ]]; then
+    # No Kubernetes here: the Agent logs in with AppRole.
+    ensure_approle
+    log "configured: KV v2 at $kv_mount/, transit key $transit_key, AppRole role $release-agent"
+    return
+  fi
   ensure_mount auth "$auth_mount" kubernetes
   ensure_kubernetes_config
   ensure_policy "$release-platform-read" "$(policy_platform)"
@@ -607,6 +854,7 @@ cmd_seed() {
 
 cmd_ca() {
   [[ -z "$addr" ]] || die "ca reads the in-cluster CA; with --addr use your OpenBao's CA certificate"
+  [[ -z "$compose_project" ]] || die "with --compose the CA certificate is ca.crt in the --tls-dir the tls command wrote"
   [[ -n "$ca_out" ]] || die "ca needs --ca-out FILE"
   local pem
   pem="$("${kube[@]}" -n "$namespace" get secret openbao-server-tls -o jsonpath='{.data.ca\.crt}' | python3 -c 'import base64,sys; sys.stdout.write(base64.b64decode(sys.stdin.read()).decode())')"
@@ -617,6 +865,7 @@ cmd_ca() {
 
 cmd_reload_tls() {
   [[ -z "$addr" ]] || die "reload-tls manages the in-cluster servers"
+  [[ -z "$compose_project" ]] || die "with --compose the server reads its certificate at start: restart the $compose_service service, then unseal"
   local pod
   while IFS= read -r pod; do
     [[ -n "$pod" ]] || continue
@@ -643,6 +892,7 @@ cmd_status() {
 case "$command" in
   all)
     # init initializes only an uninitialized cluster, then unseals.
+    [[ -z "$compose_project" || -z "$ca_out" ]] || die "with --compose the CA certificate is ca.crt in the --tls-dir the tls command wrote"
     if [[ -z "$addr" ]]; then cmd_init; fi
     cmd_configure
     if [[ -n "$ca_out" ]]; then cmd_ca; fi
@@ -650,7 +900,9 @@ case "$command" in
   init) cmd_init ;;
   unseal) cmd_unseal ;;
   configure) cmd_configure ;;
+  approle) cmd_approle ;;
   seed) cmd_seed ;;
+  tls) cmd_tls ;;
   ca) cmd_ca ;;
   reload-tls) cmd_reload_tls ;;
   status) cmd_status ;;

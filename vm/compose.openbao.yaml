@@ -1,0 +1,76 @@
+# The bundled OpenBao (MPL-2.0) of the single-server install: added by vm/up.py
+# unless deployment.json sets secrets.provider to "files". vm/up.py also starts
+# this file by itself, before the platform, so the Agent can fill
+# secrets_directory first. Never merge compose.yaml into this stack.
+#
+# One server on Raft storage with TLS from a private CA; never dev mode. Neither
+# service publishes a port, and their network has no route out and no other
+# member. OpenBao starts sealed after every restart:
+#   scripts/openbao-bootstrap.sh unseal --compose kionga-public --key-file KEYS
+name: kionga-public
+services:
+  openbao:
+    image: ${KIONGA_OPENBAO_IMAGE:?supply digest through vm/up.py}
+    restart: unless-stopped
+    # Root only until config/openbao/server-entrypoint.sh has copied the TLS key
+    # into a private tmpfs; the server itself runs as the image's openbao user.
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/run/openbao:size=1m,mode=0700", "/tmp:size=16m"]
+    mem_limit: 512m
+    pids_limit: 256
+    stop_grace_period: 30s
+    entrypoint: [/bin/sh, /kionga/server-entrypoint.sh]
+    environment:
+      BAO_ADDR: https://127.0.0.1:8200
+      BAO_CACERT: /run/openbao/tls/ca.crt
+      HOME: /tmp
+    volumes:
+      - openbao-data:/openbao/data
+      - ../config/openbao/server.hcl:/etc/openbao/server.hcl:ro
+      - ../config/openbao/server-entrypoint.sh:/kionga/server-entrypoint.sh:ro
+      - ${KIONGA_OPENBAO_STATE_DIR:?supply through vm/up.py}/tls:/kionga/tls:ro
+    networks: [openbao]
+    healthcheck:
+      test: [CMD, bao, status]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+  # Logs in with AppRole and writes one file per secret into secrets_directory.
+  # It runs as the user that runs vm/up.py, in group 65532 (the platform
+  # containers' group), with no capability: that user owns the two login files,
+  # the Agent configuration and secrets_directory, and each file it writes is
+  # owner that user, group 65532, mode 0640, as the installer's checks require.
+  openbao-agent:
+    image: ${KIONGA_OPENBAO_IMAGE:?supply digest through vm/up.py}
+    restart: unless-stopped
+    user: ${KIONGA_OPENBAO_AGENT_USER:?supply through vm/up.py}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=16m"]
+    mem_limit: 256m
+    pids_limit: 128
+    entrypoint: [bao, agent, -config=/etc/openbao/agent.hcl]
+    environment:
+      HOME: /tmp
+    volumes:
+      - ${KIONGA_OPENBAO_STATE_DIR:?supply through vm/up.py}/agent:/etc/openbao:ro
+      - ${KIONGA_OPENBAO_STATE_DIR:?supply through vm/up.py}/approle:/kionga/approle:ro
+      - ${KIONGA_OPENBAO_STATE_DIR:?supply through vm/up.py}/tls/ca.crt:/kionga/tls/ca.crt:ro
+      - ../config/openbao/agent-healthcheck.sh:/kionga/agent-healthcheck.sh:ro
+      - ${KIONGA_SECRETS_DIR:?supply through vm/up.py}:/run/kionga/secrets
+    networks: [openbao]
+    depends_on: [openbao]
+    healthcheck:
+      test: [CMD, sh, /kionga/agent-healthcheck.sh]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+networks:
+  openbao: {internal: true}
+volumes:
+  openbao-data: {}

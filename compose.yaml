@@ -183,8 +183,12 @@ services:
     # Render the connectors enabled by the environment, derive the login-page
     # provider list from them (shared with the gateway), then serve.
     entrypoint: ["/bin/sh", "-c"]
+    # With the secrets profile the client secret is a file the OpenBao Agent
+    # renders; Dex itself only reads the variable.
     command:
       - >-
+        if [ -n "$${DEX_KIONGA_CLIENT_SECRET_FILE:-}" ]; then
+        DEX_KIONGA_CLIENT_SECRET="$$(cat "$$DEX_KIONGA_CLIENT_SECRET_FILE")" && export DEX_KIONGA_CLIENT_SECRET; fi &&
         gomplate -f /etc/kionga-sso/dex.yaml -o /tmp/dex.yaml &&
         gomplate -d dex=/tmp/dex.yaml -f /etc/kionga-sso/providers.tmpl -o /var/dex/providers.json.tmp &&
         mv /var/dex/providers.json.tmp /var/dex/providers.json &&
@@ -795,8 +799,84 @@ services:
       KIONGA_WORKSPACE_API_TOKEN: ${KIONGA_WORKSPACE_API_TOKEN:-kionga-local-workspace-api-identity-change-me}
       KIONGA_GATEWAY_INTERNAL_URL: http://gateway:8087
 
+  # ---- secrets profile: OpenBao (MPL-2.0) ------------------------------------
+  # Off unless the secrets profile and compose.secrets.yaml are both on:
+  #   make local-up SECRETS=openbao, or public-up.sh (its default).
+  # One server on Raft storage with TLS from a private CA; never dev mode. It
+  # publishes no port: scripts/openbao-bootstrap.sh --compose reaches it through
+  # `compose exec`. It starts sealed after every restart and reports unhealthy
+  # until `openbao-bootstrap.sh unseal` opens it. The pin is OPENBAO_VERSION and
+  # OPENBAO_IMAGE_DIGEST in helm/prerequisites/versions.env.
+  openbao:
+    profiles: [secrets]
+    restart: unless-stopped
+    image: quay.io/openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    # Root only until config/openbao/server-entrypoint.sh has copied the TLS key
+    # into a private tmpfs; the server itself runs as the image's openbao user.
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/run/openbao:size=1m,mode=0700", "/tmp:size=16m"]
+    entrypoint: [/bin/sh, /kionga/server-entrypoint.sh]
+    environment:
+      BAO_ADDR: https://127.0.0.1:8200
+      BAO_CACERT: /run/openbao/tls/ca.crt
+      HOME: /tmp
+    volumes:
+      - openbao-data:/openbao/data
+      - ./config/openbao/server.hcl:/etc/openbao/server.hcl:ro
+      - ./config/openbao/server-entrypoint.sh:/kionga/server-entrypoint.sh:ro
+      - ${KIONGA_OPENBAO_STATE:-./.local-state/openbao}/tls:/kionga/tls:ro
+    networks: [openbao]
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, bao, status]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Logs in with AppRole and writes each secret to the tmpfs volume of the one
+  # service that reads it (scripts/openbao_agent.py lists them). Root with a
+  # single capability, so it can read the two credential files whoever owns them
+  # on the host. Healthy once every file exists; the services that read them wait.
+  openbao-agent:
+    profiles: [secrets]
+    restart: unless-stopped
+    image: quay.io/openbao/openbao:2.7.3@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=16m"]
+    entrypoint: [bao, agent, -config=/etc/openbao/agent.hcl]
+    environment:
+      HOME: /tmp
+    depends_on:
+      openbao: {condition: service_started}
+    volumes:
+      - ${KIONGA_OPENBAO_STATE:-./.local-state/openbao}/agent:/etc/openbao:ro
+      - ${KIONGA_OPENBAO_STATE:-./.local-state/openbao}/approle:/kionga/approle:ro
+      - ${KIONGA_OPENBAO_STATE:-./.local-state/openbao}/tls/ca.crt:/kionga/tls/ca.crt:ro
+      - ./config/openbao/agent-healthcheck.sh:/kionga/agent-healthcheck.sh:ro
+      - openbao-secrets-gateway:/run/kionga/secrets/gateway
+      - openbao-secrets-dex:/run/kionga/secrets/dex
+      - openbao-secrets-sandbox-manager:/run/kionga/secrets/sandbox-manager
+      - openbao-secrets-agent-designer-runner:/run/kionga/secrets/agent-designer-runner
+    networks: [openbao]
+    healthcheck:
+      test: [CMD, sh, /kionga/agent-healthcheck.sh]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
 networks:
   default: {}
+  # OpenBao and its Agent only; no route out of the engine.
+  openbao:
+    internal: true
   # No route out of the engine: only the gateway and sandbox-manager join it.
   sandbox:
     internal: true
@@ -813,3 +893,20 @@ volumes:
   workspace-codex:
   workspace-claude:
   langflow-data:
+  openbao-data:
+  # One tmpfs volume per service that reads secrets: values never reach a disk,
+  # and a service sees only its own. Owner root (the Agent), group the reader's
+  # (READER_USERS in scripts/openbao_agent.py), mode 2750: setgid, so each file
+  # the Agent renders (0440) takes that group, and no other user can read it.
+  openbao-secrets-gateway:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=65532,mode=2750,noexec,nosuid,nodev"}
+  openbao-secrets-dex:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=1001,mode=2750,noexec,nosuid,nodev"}
+  openbao-secrets-sandbox-manager:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=0,mode=2750,noexec,nosuid,nodev"}
+  openbao-secrets-agent-designer-runner:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=65534,mode=2750,noexec,nosuid,nodev"}
