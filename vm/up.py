@@ -476,7 +476,7 @@ def main():
         # The same gate as files you deliver yourself.
         check_secret_files(secrets_directory(data, secret_settings(data)), secret_names(data))
         if args.secrets_only:
-            print("OpenBao rendered and the installer accepted: " + ", ".join(secret_names(data)))
+            print(f"OpenBao rendered and the installer accepted {len(secret_names(data))} secret files")
             return
     if env.get("KIONGA_SANDBOX_IMAGES"):
         check_sandbox_runtime(env)
