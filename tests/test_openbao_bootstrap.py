@@ -445,3 +445,32 @@ def test_init_waits_for_every_server_to_run(cluster):
     result = cluster.run("init", "--key-file", str(cluster.keys), env={"OPENBAO_BOOTSTRAP_WAIT_SECONDS": "0"})
     assert result.returncode != 0 and "1 of 3 OpenBao servers are running" in result.stderr
     assert not cluster.state["initialized"] and not cluster.keys.exists()
+
+
+def test_snapshot_and_restore_use_the_active_server(ready):
+    state = ready.state
+    state["active"] = "openbao-1"
+    ready.state_file.write_text(json.dumps(state))
+    target = ready.tmp / "openbao.snap"
+    result = ready.run("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target))
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600 and target.read_bytes()[:2] == b"\x1f\x8b"
+    result = ready.run("restore", "--key-file", str(ready.keys), "--snapshot-file", str(target), "--confirm-restore")
+    assert result.returncode == 0, result.stderr
+    snaps = [c for c in ready.calls() if c["tool"] == "bao" and c["argv"][:3] == ["operator", "raft", "snapshot"]]
+    assert [(c["pod"], c["argv"][3]) for c in snaps] == [("openbao-1", "save"), ("openbao-1", "restore")]
+    selectors = [c["argv"] for c in ready.calls() if c["tool"] == "kubectl" and "openbao-active=true" in " ".join(c["argv"])]
+    assert len(selectors) == 2
+    execs = [c["argv"] for c in ready.calls() if c["tool"] == "kubectl" and "exec" in c["argv"]]
+    assert all("-i" in argv and "-t" not in argv for argv in execs)
+    assert_no_leak(ready, result)
+
+
+def test_snapshot_with_an_external_openbao_uses_the_local_cli(ready):
+    target = ready.tmp / "openbao.snap"
+    result = ready.run("snapshot", "--addr", "https://bao.example.com:8200", "--snapshot-file", str(target),
+                       env={"BAO_TOKEN": ready.state["root"]})
+    assert result.returncode == 0, result.stderr
+    snaps = [c for c in ready.calls() if c["tool"] == "bao" and c["argv"][:3] == ["operator", "raft", "snapshot"]]
+    assert snaps[0]["pod"] == "external" and snaps[0]["addr"] == "https://bao.example.com:8200"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600 and target.read_bytes()[:2] == b"\x1f\x8b"
