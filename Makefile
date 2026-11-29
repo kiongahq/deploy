@@ -17,8 +17,8 @@ test:                      ## deploy gate tests (compose wiring, Helm chart, VM 
 
 local: local-up
 
-local-up:                  ## start; restart a stuck engine, move busy ports, pull/build only what is missing
-	bash scripts/local-up.sh
+local-up:                  ## start; restart a stuck engine, move busy ports, pull/build only what is missing (SECRETS=openbao: secrets from the bundled OpenBao)
+	bash scripts/local-up.sh $(if $(SECRETS),--secrets $(SECRETS))
 
 local-start:               ## start cached images only (no downloads or builds)
 	KIONGA_BUILD_MODE=never bash scripts/local-up.sh
