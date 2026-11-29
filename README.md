@@ -204,7 +204,8 @@ secret in `.env`.
   shares that unseal it.
 - *Restore.* `scripts/openbao-bootstrap.sh restore --compose PROJECT --key-file KEYS --snapshot-file FILE --confirm-restore`
   replaces everything OpenBao holds (secrets, policies, AppRole, the transit
-  key) with the snapshot. Without `--confirm-restore` it stops before touching
+  key) with the snapshot. The server spools it on its data volume
+  (`/openbao/data/.tmp`), which needs that much free space. Without `--confirm-restore` it stops before touching
   OpenBao; take a fresh snapshot first. Into a rebuilt server (a new `init`),
   add `--from-other-cluster`: afterwards it unseals with the key shares, and
   accepts the root token, of the cluster the snapshot came from. The same two
