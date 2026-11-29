@@ -196,6 +196,21 @@ secret in `.env`.
   credentials, which would no longer open with a new key.
 - *Rotate the Agent's login.* `scripts/openbao-bootstrap.sh approle --compose PROJECT --key-file KEYS --approle-dir DIR --agent-path ... --rotate-secret-id`,
   then restart `openbao-agent`.
+- *Back up.* `scripts/openbao-bootstrap.sh snapshot --compose PROJECT --key-file KEYS --snapshot-file /backups/openbao-2026-11-29.snap`
+  streams a Raft snapshot from the server to that host path through
+  `compose exec`, so its size is not limited by the container's 16 MiB `/tmp`.
+  The file is created mode 600 and an existing file is never overwritten. It is
+  encrypted with OpenBao's own keys: keep it off the server, with the key
+  shares that unseal it.
+- *Restore.* `scripts/openbao-bootstrap.sh restore --compose PROJECT --key-file KEYS --snapshot-file FILE --confirm-restore`
+  replaces everything OpenBao holds (secrets, policies, AppRole, the transit
+  key) with the snapshot. The server spools it on its data volume
+  (`/openbao/data/.tmp`), which needs that much free space. Without `--confirm-restore` it stops before touching
+  OpenBao; take a fresh snapshot first. Into a rebuilt server (a new `init`),
+  add `--from-other-cluster`: afterwards it unseals with the key shares, and
+  accepts the root token, of the cluster the snapshot came from. The same two
+  commands work on Kubernetes (without `--compose`; they use the active server)
+  and with `--addr` and a local `bao`.
 - *Renew TLS.* The CA and certificate last five years and the CA key is not kept.
   `scripts/openbao-bootstrap.sh tls --tls-dir DIR --renew`, restart `openbao` and
   `openbao-agent`, then unseal.
@@ -351,6 +366,44 @@ port-forward. Every grant is labelled `kionga.dev/access=operations`:
 `make support-bundle CONTEXT=my-cluster` writes a tarball with versions, the Helm
 release, Kionga resource status, events, pod status and recent logs. It never
 reads Secrets and redacts credentials; review it before sending.
+
+### Credential rewrap
+
+`gateway rewrap` re-encrypts stored Hugging Face and GitHub tokens with the
+configured key provider, for example after turning on
+`secretStore.openbao.transit`. On Kubernetes run it through the chart, not
+`kubectl exec`: the gateway image is distroless, so files written to a pod's
+`/tmp` cannot be copied out and vanish with the pod. `credentialRewrap` (off by
+default) renders a one-off Job with the gateway's environment, Secret mounts,
+ServiceAccount and network access, and keeps its job directory (snapshot,
+`progress.log`, `report.md`, `before_after.csv`, `applied.jsonl`) on a
+PersistentVolumeClaim. Each step is a `helm upgrade` with the same values plus:
+
+```bash
+--set credentialRewrap.enabled=true,credentialRewrap.mode=dry-run,credentialRewrap.jobDir=2026-11-29-plan
+--set credentialRewrap.enabled=true,credentialRewrap.mode=report,credentialRewrap.jobDir=2026-11-29-plan
+--set credentialRewrap.enabled=true,credentialRewrap.mode=apply,credentialRewrap.jobDir=2026-11-29-apply
+--set credentialRewrap.enabled=true,credentialRewrap.mode=report,credentialRewrap.jobDir=2026-11-29-apply
+# only to undo the apply run:
+--set credentialRewrap.enabled=true,credentialRewrap.mode=restore,credentialRewrap.jobDir=2026-11-29-apply
+```
+
+Follow a run with `kubectl -n kionga-system logs -f job/kionga-rewrap-<mode>-<jobDir>`
+(a long release name gets a hashed Job name instead: find it with
+`kubectl get jobs -l kionga.dev/rewrap-job-dir=<jobDir>`).
+`dry-run` and `apply` create `jobDir` and stop if it exists, so give each run a
+new one. `report` prints the directory listing and `report.md` from the claim
+with a shell image (default `applications.build.image`, pinned) and no network
+or credentials; with `credentialRewrap.reader.holdSeconds=600` its pod stays up
+so `kubectl cp kionga-system/<pod>:/var/lib/kionga/credential-rewrap/<jobDir> ./<jobDir>`
+copies the whole directory, snapshot included. The chart creates
+`<release>-credential-rewrap` (`storage.size`, `storage.storageClass`) unless
+`storage.existingClaim` names yours, and keeps it when the feature is turned off
+or the release is removed: delete it once no restore can be needed. Set
+`credentialRewrap.enabled=false` when done: a Job's pod template cannot change,
+so an upgrade that changes the gateway image or configuration while a Job is
+rendered fails with `field is immutable`. `maxRows` and `maxBytes` raise the
+apply limits and need a gateway release with `--max-rows` and `--max-bytes`.
 
 ### Live-cluster lane
 

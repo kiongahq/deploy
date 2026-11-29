@@ -304,3 +304,129 @@ def test_tls_warns_before_expiry_and_refuses_a_partial_directory(cluster):
     assert result.returncode != 0 and "holds part of a CA" in result.stderr
     assert "needs --tls-dir" in cluster.run("tls").stderr
     assert "takes a DNS name" in cluster.run("tls", "--tls-dir", str(directory), "--renew", "--tls-name", "bad name").stderr
+
+
+# snapshot and restore ----------------------------------------------------------
+
+def seeded(cluster):
+    seed = ("--key-file", str(cluster.keys), "--generate", "gateway/KIONGA_CREDENTIAL_KEY=base64:32",
+            "--generate", "shared/KIONGA_INTERNAL_TOKEN=hex:24")
+    result = cluster.compose("seed", *seed)
+    assert result.returncode == 0, result.stderr
+    cluster.reset_log()
+    return cluster
+
+
+def snapshot_calls(cluster):
+    return [c for c in cluster.calls() if c["tool"] == "bao" and c["argv"][:3] == ["operator", "raft", "snapshot"]]
+
+
+def test_snapshot_streams_to_a_private_host_file(ready):
+    seeded(ready)
+    target = ready.tmp / "backups" / "openbao.snap"
+    target.parent.mkdir()
+    result = ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target))
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    data = target.read_bytes()
+    assert data[:2] == b"\x1f\x8b" and json.loads(__import__("gzip").decompress(data))["kv"] == ready.state["kv"]
+    # The CLI writes to the exec's stdout: nothing lands in the container's /tmp.
+    calls = snapshot_calls(ready)
+    assert [c["argv"] for c in calls] == [["operator", "raft", "snapshot", "save", "/dev/stdout"]]
+    assert calls[0]["pod"] == SERVICE and calls[0]["token"]
+    execs = [c["argv"] for c in ready.calls() if c["tool"] == "docker" and "exec" in c["argv"]]
+    assert execs and all(argv[:6] == ["compose", "-p", "kionga", "exec", "-T", SERVICE] for argv in execs)
+    assert not any("/tmp" in json.dumps(c["argv"]) for c in ready.calls())
+    assert f"written to {target}" in result.stderr and "mode 600" in result.stderr
+    assert_no_leak(ready, result)
+
+
+def test_snapshot_never_overwrites_and_needs_a_directory(ready):
+    target = ready.tmp / "openbao.snap"
+    target.write_bytes(b"keep me")
+    result = ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target))
+    assert result.returncode != 0 and "refusing to overwrite" in result.stderr
+    assert target.read_bytes() == b"keep me" and not snapshot_calls(ready)
+    link = ready.tmp / "link.snap"
+    link.symlink_to(ready.tmp / "nowhere")
+    result = ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(link))
+    assert result.returncode != 0 and "refusing to overwrite" in result.stderr and not (ready.tmp / "nowhere").exists()
+    result = ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(ready.tmp / "missing" / "a.snap"))
+    assert result.returncode != 0 and "does not exist" in result.stderr
+    assert "needs --snapshot-file" in ready.compose("snapshot", "--key-file", str(ready.keys)).stderr
+
+
+def test_a_failed_snapshot_leaves_no_partial_file(ready):
+    state = ready.state
+    state["snapshot_fails"] = True
+    ready.state_file.write_text(json.dumps(state))
+    target = ready.tmp / "openbao.snap"
+    result = ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target))
+    assert result.returncode != 0 and "snapshot failed" in result.stderr and not target.exists()
+
+
+def test_snapshot_refuses_a_sealed_server(ready):
+    state = ready.state
+    state["sealed"] = {SERVICE: True}
+    ready.state_file.write_text(json.dumps(state))
+    target = ready.tmp / "openbao.snap"
+    result = ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target))
+    assert result.returncode != 0 and "run init or unseal first" in result.stderr and not target.exists()
+
+
+def test_restore_needs_explicit_confirmation(ready):
+    seeded(ready)
+    target = ready.tmp / "openbao.snap"
+    assert ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target)).returncode == 0
+    ready.reset_log()
+    result = ready.compose("restore", "--key-file", str(ready.keys), "--snapshot-file", str(target))
+    assert result.returncode != 0 and "--confirm-restore" in result.stderr
+    assert not any(c["tool"] in ("bao", "docker") for c in ready.calls()), "nothing reached OpenBao"
+
+
+def test_restore_puts_the_snapshot_back(ready):
+    seeded(ready)
+    target = ready.tmp / "openbao.snap"
+    assert ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target)).returncode == 0
+    before = ready.state["kv"]
+    rotated = ready.compose("seed", "--key-file", str(ready.keys), "--rotate", "gateway/KIONGA_CREDENTIAL_KEY=base64:32")
+    assert rotated.returncode == 0 and ready.state["kv"] != before
+    ready.reset_log()
+    result = ready.compose("restore", "--key-file", str(ready.keys), "--snapshot-file", str(target), "--confirm-restore")
+    assert result.returncode == 0, result.stderr
+    assert ready.state["kv"] == before
+    calls = snapshot_calls(ready)
+    assert [c["argv"] for c in calls] == [["operator", "raft", "snapshot", "restore", "/dev/stdin"]]
+    assert calls[0]["token"] and calls[0]["pod"] == SERVICE
+    assert_no_leak(ready, result)
+
+
+def test_restore_refuses_a_shared_or_foreign_file(ready):
+    target = ready.tmp / "openbao.snap"
+    assert ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target)).returncode == 0
+    target.chmod(0o644)
+    result = ready.compose("restore", "--key-file", str(ready.keys), "--snapshot-file", str(target), "--confirm-restore")
+    assert result.returncode != 0 and "chmod 600" in result.stderr
+    other = ready.tmp / "notes.txt"
+    other.write_text("not a snapshot")
+    other.chmod(0o600)
+    result = ready.compose("restore", "--key-file", str(ready.keys), "--snapshot-file", str(other), "--confirm-restore")
+    assert result.returncode != 0 and "not an OpenBao snapshot" in result.stderr
+    result = ready.compose("restore", "--key-file", str(ready.keys), "--snapshot-file", str(ready.tmp / "none"), "--confirm-restore")
+    assert result.returncode != 0 and "no snapshot at" in result.stderr
+
+
+def test_restore_from_another_cluster_needs_its_own_flag(ready):
+    seeded(ready)
+    target = ready.tmp / "openbao.snap"
+    assert ready.compose("snapshot", "--key-file", str(ready.keys), "--snapshot-file", str(target)).returncode == 0
+    state = ready.state
+    state["cluster"] = "rebuilt"
+    ready.state_file.write_text(json.dumps(state))
+    args = ("restore", "--key-file", str(ready.keys), "--snapshot-file", str(target), "--confirm-restore")
+    result = ready.compose(*args)
+    assert result.returncode != 0 and "restore failed" in result.stderr
+    result = ready.compose(*args, "--from-other-cluster")
+    assert result.returncode == 0, result.stderr
+    assert snapshot_calls(ready)[-1]["argv"] == ["operator", "raft", "snapshot", "restore", "-force", "/dev/stdin"]
+    assert "key shares of the cluster the snapshot came from" in result.stderr

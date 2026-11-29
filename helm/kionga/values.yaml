@@ -287,6 +287,48 @@ secretStore:
       port: 8200
       to: []
 
+# One-off credential rewrap: `gateway rewrap` as a Job, with the gateway's
+# environment, Secret mounts, ServiceAccount and network access, and its job
+# directory (snapshot, progress log, report, before/after CSV) on a
+# PersistentVolumeClaim that outlives the pod. Off by default. Run the steps as
+# successive `helm upgrade`s, each with a new jobDir for dry-run and apply:
+#   mode=dry-run jobDir=2026-11-29-plan   then mode=report jobDir=2026-11-29-plan
+#   mode=apply   jobDir=2026-11-29-apply  then mode=report jobDir=2026-11-29-apply
+#   if needed: mode=restore jobDir=2026-11-29-apply (reads its applied.jsonl)
+# Logs: kubectl logs job/<release>-rewrap-<mode>-<jobDir> (or find it with
+# -l kionga.dev/rewrap-job-dir=<jobDir> when the name is hashed). Set enabled=false
+# when done; the claim the chart created is kept (helm.sh/resource-policy).
+credentialRewrap:
+  enabled: false
+  # dry-run: report what would change. apply: snapshot, then re-encrypt.
+  # restore: put back what the apply run in jobDir replaced. report: print
+  # jobDir's report.md (no database or OpenBao access).
+  mode: dry-run
+  # The run's directory on the volume. dry-run and apply create it and stop if
+  # it exists; restore and report read it.
+  jobDir: ""
+  storage:
+    # A PersistentVolumeClaim you created. Empty: the chart creates
+    # <release>-credential-rewrap with storageClass (default: storageClass
+    # above) and size.
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
+  # apply only, 0 = the gateway's defaults. Needs a gateway image whose rewrap
+  # has --max-rows and --max-bytes: raise them only after approving a larger
+  # snapshot.
+  maxRows: 0
+  maxBytes: 0
+  # 0: no deadline. A deadline stops apply part way; restore undoes it.
+  activeDeadlineSeconds: 0
+  reader:
+    # mode=report: an image with /bin/sh, cat and tar. Empty:
+    # applications.build.image (pinned BuildKit, Alpine-based).
+    image: ""
+    # Keep the report pod running this long so the whole directory can be
+    # copied out: kubectl cp <namespace>/<pod>:/var/lib/kionga/credential-rewrap/<jobDir> ./<jobDir>
+    holdSeconds: 0
+
 # Roll a Deployment when a Secret it mounts changes, through Reloader
 # (installed by helm/prerequisites/install.sh): each Deployment is annotated
 # with the Secrets it reads. Without Reloader the annotation does nothing.
