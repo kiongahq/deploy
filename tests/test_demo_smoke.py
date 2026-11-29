@@ -19,7 +19,6 @@ GET_ROUTES = {
     "/api/v1/pipelines/runs/run-1": {"status": "succeeded", "engine_run_id": "engine-1"},
     "/api/v1/models": {"items": [{"id": "model-1", "name": "churn-classifier"}]},
     "/api/v1/tools": {"items": []},
-    "/api/v1/agents/agent-1/sessions": {"items": []},
     "/api/v1/features": {"total": 2},
     "/api/v1/storage/buckets": {"buckets": ["a", "b", "c", "d"]},
     "/api/v1/storage/objects": {"objects": ["customer_profile/part-0"]},
@@ -32,14 +31,15 @@ POST_ROUTES = {
     "/api/v1/tools": {"id": "tool-1"},
     "/api/v1/agents": {"id": "agent-1"},
     "/api/v1/agents/agent-1/invoke": {"reply": "Invoices are issued monthly."},
-    # No endpoint_url: the smoke then skips the 20 second serving cold start.
-    "/api/v1/models/model-1/deploy": {},
+    "/api/v1/models/model-1/deploy": {"endpoint_url": "http://serving.invalid/churn"},
+    "/api/v1/models/model-1/predict": {"predictions": [0]},
     "/get-online-features": {"results": [{"values": {"plan": "pro"}}]},
 }
 
 
 class Gateway(BaseHTTPRequestHandler):
     seen = []
+    sessions = []
 
     def log_message(self, *args):
         pass
@@ -56,33 +56,41 @@ class Gateway(BaseHTTPRequestHandler):
         Gateway.seen.append((self.command, self.path.split("?")[0], status, self.headers.get("Content-Type")))
 
     def do_GET(self):
-        body = GET_ROUTES.get(self.path.split("?")[0])
+        path = self.path.split("?")[0]
+        if path == "/api/v1/agents/agent-1/sessions":
+            return self.reply(200, {"items": [{"id": sid, "turns": 1} for sid in Gateway.sessions]})
+        body = GET_ROUTES.get(path)
         self.reply(200, body) if body is not None else self.reply(404, {"error": "not_found"})
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        raw = self.rfile.read(length)
         path = self.path.split("?")[0]
         if path == "/auth/local/login":
             return self.reply(303, {}, [("Set-Cookie", "kionga_local_session=stub; Path=/; HttpOnly")])
         media = (self.headers.get("Content-Type") or "").split(";")[0].strip()
         if path.startswith("/api/") and length and media != "application/json":
             return self.reply(415, {"error": "unsupported_media_type"})
+        if path == "/api/v1/agents/agent-1/invoke":
+            Gateway.sessions.append(json.loads(raw)["session_id"])
         body = POST_ROUTES.get(path)
         self.reply(201, body) if body is not None else self.reply(404, {"error": "not_found"})
 
 
 def run_smoke(tmp_path):
     Gateway.seen = []
+    Gateway.sessions = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}"
     # A docker that reports nothing running, so the realtime step skips instead
-    # of touching a real engine.
+    # of touching a real engine, and a sleep that returns at once, so the serving
+    # cold-start and session waits cost nothing.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "docker").write_text("#!/bin/sh\nexit 1\n")
-    (bin_dir / "docker").chmod(0o755)
+    for name in ("docker", "sleep"):
+        (bin_dir / name).write_text("#!/bin/sh\nexit %d\n" % (1 if name == "docker" else 0))
+        (bin_dir / name).chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k not in {"KIONGA_TOKEN", "KIONGA_SECRETS"}}
     env.update(GATEWAY=url, FEATURES=url, KIONGA_ENGINE="docker", PATH=f"{bin_dir}:{env['PATH']}")
     try:
@@ -91,11 +99,11 @@ def run_smoke(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
-    return result.stdout + result.stderr
+    return result.returncode, result.stdout + result.stderr
 
 
 def test_smoke_writes_are_sent_as_json(tmp_path):
-    output = run_smoke(tmp_path)
+    code, output = run_smoke(tmp_path)
     rejected = [entry for entry in Gateway.seen if entry[2] == 415]
     assert rejected == [], f"gateway refused non-JSON bodies: {rejected}\n{output}"
     for line in ("project created (project-1)", "run submitted (run-1)", "tool registered (feature_store_lookup)",
@@ -106,3 +114,4 @@ def test_smoke_writes_are_sent_as_json(tmp_path):
                                              "/api/v1/agents", "/api/v1/agents/agent-1/invoke",
                                              "/api/v1/models/model-1/deploy"}
     assert all(entry[3] == "application/json" for entry in writes), writes
+    assert "0 failed" in output and code == 0, output
