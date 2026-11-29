@@ -511,7 +511,8 @@ def test_public_up_refuses_an_owned_secret_in_env_before_starting_anything(tmp_p
 
 @pytest.mark.parametrize("unset", [False, True])
 def test_public_up_env_mode_never_touches_openbao(tmp_path, unset):
-    env = {k: v for k, v in PUBLIC_ENV.items() if not (unset and k == "KIONGA_SECRETS")}
+    # PUBLIC_ENV has no KIONGA_SECRETS line, like a .env from before OpenBao was bundled.
+    env = PUBLIC_ENV if unset else {**PUBLIC_ENV, "KIONGA_SECRETS": "env"}
     result, calls = public_up(tmp_path, env)
     assert result.returncode == 0, result.stderr
     assert "public preflight: ok (secrets: env)" in result.stdout
