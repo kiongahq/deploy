@@ -183,8 +183,13 @@ trace_proxy_keys() {
 # .env (an old copy of .env.example) is ignored; one set in the shell is an
 # explicit choice, so it stops the start instead. Values are never printed.
 ensure_local_secrets() {
-  local var value stored from_env content="" temporary project_key="" trace_keys
+  local var value stored from_env content="" temporary project_key="" trace_keys owned=" "
+  # With OpenBao, a secret it owns gets no second, unused copy here.
+  if [[ "$SECRETS_MODE" == openbao ]]; then
+    owned+="$(python3 "$ROOT/scripts/openbao_agent.py" names | tr '\n' ' ')" || fail "could not list the secrets OpenBao owns"
+  fi
   for var in "${LOCAL_SECRETS[@]}"; do
+    [[ "$owned" != *" $var "* ]] || continue
     value="${!var:-}"
     if [[ -n "$value" ]]; then
       local_secret_ok "$value" || fail "$var set in the shell must be at least $MIN_LOCAL_SECRET_LENGTH characters of A-Za-z0-9._~-. Unset it to use a generated value."

@@ -9,10 +9,11 @@
 # POSIX sh on purpose: the container is the busybox shell of the Caddy image.
 #
 # KIONGA_SECRETS picks where secrets come from:
-#   openbao  (public-up.sh's default) the secrets OpenBao owns, OPENBAO_SECRETS
+#   openbao  (new installs: .env.example sets it) the secrets OpenBao owns, OPENBAO_SECRETS
 #            below, must not be set here: the OpenBao Agent renders them as files
 #            (compose.secrets.yaml). Every other credential follows the rules below.
-#   env      every credential comes from .env.
+#   env      every credential comes from .env. Also when KIONGA_SECRETS is
+#            unset, so a .env written before OpenBao was bundled keeps working.
 # In Compose the value is a literal in compose.public.yaml (env) that only
 # compose.public.secrets.yaml changes, so .env cannot switch the rules.
 #
@@ -61,7 +62,7 @@ if [ "${1:-}" = "--list-openbao" ]; then
   exit 0
 fi
 
-mode=${KIONGA_SECRETS:-openbao}
+mode=${KIONGA_SECRETS:-env}
 case "$mode" in
   openbao|env) ;;
   *) echo "public preflight: KIONGA_SECRETS must be openbao or env" >&2; exit 1 ;;

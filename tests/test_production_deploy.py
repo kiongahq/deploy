@@ -29,10 +29,7 @@ def vm_inputs(tmp_path):
     deployment = dict(domain="app.company.test", acme_email="ops@company.test",
                       gateway_image="registry/gateway@sha256:" + "a" * 64,
                       caddy_image="caddy@sha256:" + "b" * 64,
-                      config_file=str(config), secrets_directory=str(secrets),
-                      # Files delivered by the operator. The default, the bundled OpenBao,
-                      # is covered by tests/test_vm_openbao.py.
-                      secrets={"provider": "files"})
+                      config_file=str(config), secrets_directory=str(secrets))
     path = tmp_path / "deployment.json"
     path.write_text(json.dumps(deployment))
     return path, deployment

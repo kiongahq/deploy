@@ -895,10 +895,18 @@ volumes:
   langflow-data:
   openbao-data:
   # One tmpfs volume per service that reads secrets: values never reach a disk,
-  # and a service sees only its own.
-  openbao-secrets-gateway: &secrets-volume
+  # and a service sees only its own. Owner root (the Agent), group the reader's
+  # (READER_USERS in scripts/openbao_agent.py), mode 2750: setgid, so each file
+  # the Agent renders (0440) takes that group, and no other user can read it.
+  openbao-secrets-gateway:
     driver: local
-    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,mode=0755,noexec,nosuid,nodev"}
-  openbao-secrets-dex: *secrets-volume
-  openbao-secrets-sandbox-manager: *secrets-volume
-  openbao-secrets-agent-designer-runner: *secrets-volume
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=65532,mode=2750,noexec,nosuid,nodev"}
+  openbao-secrets-dex:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=1001,mode=2750,noexec,nosuid,nodev"}
+  openbao-secrets-sandbox-manager:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=0,mode=2750,noexec,nosuid,nodev"}
+  openbao-secrets-agent-designer-runner:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,uid=0,gid=65534,mode=2750,noexec,nosuid,nodev"}

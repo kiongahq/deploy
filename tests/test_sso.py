@@ -33,8 +33,6 @@ PUBLIC_ENV = {
         "LANGFLOW_SECRET_KEY")},
     "KIONGA_SANDBOX_TOKEN": "".join(["public-sandbox-"] * 3),
     "KIONGA_SANDBOX_IMAGES": "registry/sandbox@sha256:" + "a" * 64,
-    # Every secret in .env. The OpenBao default is covered by tests/test_compose_secrets.py.
-    "KIONGA_SECRETS": "env",
 }
 OAUTH_ENV = {
     "KIONGA_GITHUB_CLIENT_ID": "gh-id", "KIONGA_GITHUB_CLIENT_SECRET": "gh-secret-value",

@@ -23,14 +23,14 @@ SERVICES = "gateway\ncaddy\nopenbao\nopenbao-agent\n"
 
 
 def inputs(tmp_path, teams=None, references=None, openbao=None, make_directory=False):
-    """A deployment with no secrets block (the default) and no secret files."""
+    """A deployment that chooses the bundled OpenBao, and no secret files."""
     path, data = vm_inputs(tmp_path)
     shutil.rmtree(data["secrets_directory"])
     if make_directory:
         Path(data["secrets_directory"]).mkdir()
-    del data["secrets"]
+    data.pop("secrets", None)
     state = tmp_path / "state"
-    data["secrets"] = {"openbao": {"state_directory": str(state), "wait_seconds": 1, **(openbao or {})}}
+    data["secrets"] = {"provider": "openbao", "openbao": {"state_directory": str(state), "wait_seconds": 1, **(openbao or {})}}
     if teams is not None:
         data["agent_teams"] = teams
     if references is not None:
@@ -88,9 +88,21 @@ def run_main(monkeypatch, path, *flags):
 
 # Settings ------------------------------------------------------------------------
 
-def test_openbao_is_the_default_with_the_shared_image_pin(tmp_path):
+def test_an_omitted_secrets_block_keeps_delivered_files(tmp_path):
+    # Regression: a deployment file written before OpenBao was bundled switched to
+    # OpenBao on upgrade and stopped until someone bootstrapped it.
+    path, data = vm_inputs(tmp_path)
+    data.pop("secrets", None)
+    path.write_text(json.dumps(data))
+    assert vm.secret_settings(data) == {"provider": "files"}
+    assert vm.secret_settings({"secrets": {}}) == {"provider": "files"}
+    assert files(vm.compose_command(path)) == ["compose.yaml"]
+    assert not [name for name in vm.deployment_environment(path) if "OPENBAO" in name]
+
+
+def test_openbao_uses_the_shared_image_pin(tmp_path):
     path, data = inputs(tmp_path)
-    del data["secrets"]
+    data["secrets"] = {"provider": "openbao"}
     settings = vm.secret_settings(data)
     pins = dict(line.split("=", 1) for line in (ROOT / "helm/prerequisites/versions.env").read_text().splitlines()
                 if "=" in line and not line.startswith("#"))
@@ -111,11 +123,11 @@ def test_the_files_provider_leaves_openbao_out(tmp_path):
 @pytest.mark.parametrize("block,message", [
     ({"provider": "vault"}, "secrets.provider must be openbao or files"),
     ({"backend": "openbao"}, "secrets accepts only"),
-    ({"openbao": {"image": "quay.io/openbao/openbao:latest"}}, "pinned to a verified SHA256"),
-    ({"openbao": {"state_directory": "relative/path"}}, "absolute path"),
-    ({"openbao": {"dev_mode": True}}, "secrets.openbao accepts only"),
-    ({"openbao": {"render_interval_seconds": 0}}, "whole number from 1 to 86400"),
-    ({"openbao": {"wait_seconds": "60"}}, "whole number from 1 to 3600"),
+    ({"provider": "openbao", "openbao": {"image": "quay.io/openbao/openbao:latest"}}, "pinned to a verified SHA256"),
+    ({"provider": "openbao", "openbao": {"state_directory": "relative/path"}}, "absolute path"),
+    ({"provider": "openbao", "openbao": {"dev_mode": True}}, "secrets.openbao accepts only"),
+    ({"provider": "openbao", "openbao": {"render_interval_seconds": 0}}, "whole number from 1 to 86400"),
+    ({"provider": "openbao", "openbao": {"wait_seconds": "60"}}, "whole number from 1 to 3600"),
     ({"provider": "files", "openbao": {"state_directory": "/etc/kionga/openbao"}}, "needs secrets.provider openbao"),
     ("openbao", "secrets accepts only"),
 ])
@@ -124,11 +136,11 @@ def test_unsafe_secret_settings_are_refused(block, message):
         vm.secret_settings({"secrets": block})
 
 
-def test_the_example_uses_the_default_and_every_key_is_known():
+def test_the_example_chooses_openbao_for_new_installs_and_every_key_is_known():
     data = json.loads((ROOT / "vm/deployment.example.json").read_text())
     assert set(data["secrets"]) <= vm.SECRET_KEYS and set(data["secrets"]["openbao"]) <= vm.OPENBAO_KEYS
     assert data["secrets"]["provider"] == "openbao"
-    assert vm.secret_settings({"secrets": {"openbao": {"state_directory": data["secrets"]["openbao"]["state_directory"]}}})
+    assert vm.secret_settings({"secrets": data["secrets"]})["provider"] == "openbao"
 
 
 def test_each_file_comes_from_its_place_in_kv(tmp_path):

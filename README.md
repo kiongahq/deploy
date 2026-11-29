@@ -127,7 +127,8 @@ AppRole (a `role-id` and a `secret-id` file, mode 600; Compose has no workload
 identity to log in with), reads only the KV paths it renders, and writes each
 secret to a file. Services read `<NAME>_FILE`.
 
-**Single server (`public-up.sh`, `vm/up.py`).** OpenBao is the default. The Agent
+**Single server (`public-up.sh`, `vm/up.py`).** New installs use OpenBao:
+`vm/deployment.example.json` sets `"secrets": {"provider": "openbao"}`. The Agent
 runs as the user that runs `vm/up.py`, in group 65532 (the platform containers'
 group), with no capabilities. It writes every secret file into
 `secrets_directory` (owner that user, group 65532, mode 0640), and the
@@ -153,24 +154,30 @@ teams add `agent-designer/KIONGA_DESIGNER_RUNNER_TOKEN` and
 `sandbox/KIONGA_SANDBOX_TOKEN`, and each name in `secret_references.files` lives at
 `secret-references/<NAME>`. The message `public-up.sh` prints lists the exact paths
 for your deployment file. `python3 vm/up.py deployment.json --secrets-only` renders
-and checks the files without starting the platform. To deliver the files yourself
-instead, set `"secrets": {"provider": "files"}` in the deployment file; a
-deployment file written before OpenBao was bundled needs that line or the
-bootstrap above.
+and checks the files without starting the platform.
+
+*Upgrading.* A deployment file with no `secrets` block (one written before OpenBao
+was bundled) keeps delivering its own files, exactly as before; nothing about
+OpenBao starts. To move it to OpenBao, add `"secrets": {"provider": "openbao"}`,
+run the bootstrap above, and seed the values your files hold today.
 
 **Compose (`compose.yaml`).** `make local-up SECRETS=openbao` turns on the
 `secrets` profile and `compose.secrets.yaml`; the choice is remembered in
 `.local-state/secrets-mode` (`SECRETS=local` goes back). It initializes, unseals
 and seeds OpenBao by itself and keeps the unseal keys in `.local-state/openbao`,
-which is right for a laptop only. OpenBao then owns the gateway's sign-in client
+which is right for a laptop only. Each reader's files live on its own tmpfs
+volume, owned by root with the reader's group (setgid), mode 0440, so no other
+user in that container can read them. OpenBao then owns the gateway's sign-in client
 secret, break-glass password and credential key, the sandbox token and the Agent
 Designer runner token (`python3 scripts/openbao_agent.py names`). A value for one
 of them in `.env` or the shell stops the start: each secret has one source. The
 other credentials (PostgreSQL, the object store, the internal token, workspace
 tokens, Langfuse) stay where they were, because at least one service that needs
 each can only read it from its environment. The legacy public overlay
-(`KIONGA_LEGACY_PUBLIC_DEPLOY=1 ./public-up.sh`) uses the same profile by default
-and prints the bootstrap commands; `KIONGA_SECRETS=env` keeps every secret in `.env`.
+(`KIONGA_LEGACY_PUBLIC_DEPLOY=1 ./public-up.sh`) uses the same profile with
+`KIONGA_SECRETS=openbao`, which `.env.example` sets for new installs, and prints the
+bootstrap commands; `KIONGA_SECRETS=env`, or a `.env` without the line, keeps every
+secret in `.env`.
 
 **Day two.**
 

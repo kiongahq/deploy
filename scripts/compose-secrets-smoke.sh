@@ -150,6 +150,18 @@ for item in gateway/OIDC_CLIENT_SECRET:gateway:OIDC_CLIENT_SECRET gateway/KIONGA
   IFS=: read -r file path key <<<"$item"
   [[ "$(file_hash "$file")" == "$(kv_hash "$path" "$key")" ]] || smoke_fail "$file does not hold kionga/$path $key"
 done
+# Only the reader's group may read its files: owner root, the reader's group, 0440.
+for item in gateway:65532 dex:1001 sandbox-manager:0 agent-designer-runner:65534; do
+  service="${item%%:*}" gid="${item##*:}"
+  for path in $(compose exec -T openbao-agent sh -c "ls /run/kionga/secrets/$service"); do
+    mode="$(compose exec -T openbao-agent stat -c '%u:%g %a' "/run/kionga/secrets/$service/$path")"
+    [[ "$mode" == "0:$gid 440" ]] || smoke_fail "$service/$path is $mode, not 0:$gid 440"
+  done
+done
+if compose exec -T -u 12345:12345 openbao-agent cat /run/kionga/secrets/gateway/KIONGA_LOCAL_PASSWORD >/dev/null 2>&1; then
+  smoke_fail "a user outside the gateway's group can read the gateway's secret files"
+fi
+echo "each reader's files are 0440 in its own group; other users are refused"
 password="$WORK/password"
 ( umask 077; compose exec -T openbao-agent cat /run/kionga/secrets/gateway/KIONGA_LOCAL_PASSWORD >"$password" )
 [[ "$(login "$password")" == ok ]] || smoke_fail "the gateway refused the password the Agent rendered"

@@ -21,10 +21,11 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 set -a; source .env; set +a
-# Where secrets come from: openbao (the default) takes the secrets listed by
-# `python3 scripts/openbao_agent.py names` from the bundled OpenBao and refuses
-# them in .env; env keeps every secret in .env.
-export KIONGA_SECRETS="${KIONGA_SECRETS:-openbao}"
+# Where secrets come from: openbao (what .env.example sets for new installs)
+# takes the secrets listed by `python3 scripts/openbao_agent.py names` from the
+# bundled OpenBao and refuses them in .env; env, or no KIONGA_SECRETS at all (a
+# .env written before OpenBao was bundled), keeps every secret in .env.
+export KIONGA_SECRETS="${KIONGA_SECRETS:-env}"
 # Every required setting is present, no credential is a local default, and no
 # secret OpenBao owns is also in .env. The public-preflight service in
 # compose.public.yaml runs the same script.

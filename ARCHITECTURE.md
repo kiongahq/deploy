@@ -40,7 +40,9 @@ and log exporter profiles.
 
 `up.py` deploys `vm/compose.yaml` (gateway and Caddy) from a non-secret deployment
 JSON (`deployment.example.json`), a config file (`config.example.json`) and secret
-files in `secrets_directory`. By default the bundled OpenBao writes those files:
+files in `secrets_directory`. With `"secrets": {"provider": "openbao"}` (set in
+`deployment.example.json` for new installs; an omitted block keeps operator-delivered
+files) the bundled OpenBao writes those files:
 `compose.openbao.yaml` adds one OpenBao server and an OpenBao Agent, `up.py` starts
 them before the platform, removes the previous files, waits for the Agent to
 render every one, and then runs the same file checks it runs on files an operator

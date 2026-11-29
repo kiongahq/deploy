@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Deploy pinned VM images using non-secret JSON and secret files.
 
-The files in secrets_directory come from the bundled OpenBao by default: its Agent
-renders them, and this script waits for them. With "secrets": {"provider": "files"}
-you deliver the files yourself. Either way the same file checks decide whether the
+With "secrets": {"provider": "openbao"} (what deployment.example.json sets for new
+installs) the bundled OpenBao's Agent renders the files in secrets_directory, and
+this script waits for them. Without it you deliver the files yourself, as before. Either way the same file checks decide whether the
 platform starts."""
 import argparse
 import atexit
@@ -85,11 +85,13 @@ def default_openbao_image():
 
 
 def secret_settings(data):
-    """Validated secrets block: {"provider": "files"} or the bundled OpenBao's settings."""
+    """Validated secrets block: {"provider": "files"} or the bundled OpenBao's settings.
+    No block, or no provider, means files: a deployment file written before OpenBao was
+    bundled keeps working. New installs set "provider": "openbao" (deployment.example.json)."""
     block = data.get("secrets", {})
     if not isinstance(block, dict) or set(block) - SECRET_KEYS:
         raise ValueError(f"secrets accepts only: {', '.join(sorted(SECRET_KEYS))}")
-    provider = block.get("provider", "openbao")
+    provider = block.get("provider", "files")
     if provider not in ("openbao", "files"):
         raise ValueError("secrets.provider must be openbao or files")
     openbao = block.get("openbao", {})

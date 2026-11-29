@@ -30,7 +30,8 @@ OWNED = agent.compose_names()
 # In public mode these four are what .env calls the owned secrets; the other two
 # names (the local Dex variable and the credential key) are optional there.
 PUBLIC_OWNED = ("DEX_CLIENT_SECRET", "KIONGA_LOCAL_PASSWORD", "KIONGA_SANDBOX_TOKEN", "KIONGA_DESIGNER_RUNNER_TOKEN")
-OPENBAO_ENV = {k: v for k, v in PUBLIC_ENV.items() if k not in OWNED and k != "KIONGA_SECRETS"}
+# A new install's .env: .env.example sets KIONGA_SECRETS=openbao and leaves the owned secrets out.
+OPENBAO_ENV = {**{k: v for k, v in PUBLIC_ENV.items() if k not in OWNED}, "KIONGA_SECRETS": "openbao"}
 # The variable each reader took the value from before, and the one that names the file now.
 READS = {
     ("gateway", "OIDC_CLIENT_SECRET"): ("OIDC_CLIENT_SECRET", "OIDC_CLIENT_SECRET_FILE"),
@@ -111,6 +112,30 @@ def test_each_reader_gets_its_own_tmpfs_volume_and_only_that():
     for name, service in compose["services"].items():
         if name != "openbao-agent":
             assert not any("openbao-secrets-" in str(volume) for volume in service.get("volumes", [])), name
+
+
+def test_only_the_reader_can_read_its_secret_files():
+    # Regression: files were 0444 on a 0755 volume, so any user in a reader's
+    # container could read them. Now the volume is root with the reader's group,
+    # setgid 2750, and every rendered file is 0440.
+    compose, overlay = load("compose.yaml"), load("compose.secrets.yaml")
+    assert agent.COMPOSE_PERMS == "0440"
+    assert set(agent.READER_USERS) == {service for service, _ in readers()}
+    for service, user in agent.READER_USERS.items():
+        options = dict(item.split("=", 1) for item in compose["volumes"][f"openbao-secrets-{service}"]["driver_opts"]["o"].split(",") if "=" in item)
+        assert (options["uid"], options["gid"], options["mode"]) == ("0", user.split(":")[1], "2750"), service
+        # The reader runs as exactly that user, pinned in one of the two files.
+        pinned = overlay["services"][service].get("user") or compose["services"][service].get("user")
+        assert pinned == user, service
+    assert 'o: "size=1m,mode=0755' not in (ROOT / "compose.yaml").read_text()
+
+
+def test_the_rendered_files_are_0440(tmp_path):
+    result = subprocess.run(["python3", str(ROOT / "scripts/openbao_agent.py"), "render", "--out", str(tmp_path / "agent")],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    config = (tmp_path / "agent" / "agent.hcl").read_text()
+    assert config.count('perms                = "0440"') == len(readers()) and '"0444"' not in config
 
 
 @pytest.mark.parametrize("service,name", sorted(READS))
@@ -210,11 +235,24 @@ def test_preflight_and_the_table_name_the_same_secrets():
     assert set(PUBLIC_OWNED) <= set(OWNED)
 
 
-def test_preflight_defaults_to_openbao_and_passes_without_the_secrets_it_owns():
+def test_preflight_in_openbao_mode_passes_without_the_secrets_it_owns():
     result = run_preflight(OPENBAO_ENV)
     assert result.returncode == 0, result.stderr
     assert "public preflight: ok (secrets: openbao)" in result.stdout
-    assert run_preflight({**OPENBAO_ENV, "KIONGA_SECRETS": "openbao"}).returncode == 0
+
+
+def test_an_env_without_kionga_secrets_keeps_every_secret_in_env():
+    # Regression: a .env written before OpenBao was bundled switched to OpenBao on
+    # upgrade. Unset means env; only .env.example (new installs) chooses openbao.
+    old = {k: v for k, v in PUBLIC_ENV.items() if k != "KIONGA_SECRETS"}
+    result = run_preflight(old)
+    assert result.returncode == 0, result.stderr
+    assert "public preflight: ok (secrets: env)" in result.stdout
+    result = run_preflight({k: v for k, v in old.items() if k != "KIONGA_LOCAL_PASSWORD"})
+    assert result.returncode == 1 and "KIONGA_LOCAL_PASSWORD is not set" in result.stderr
+    example = dict(line.split("=", 1) for line in (ROOT / ".env.example").read_text().splitlines()
+                   if "=" in line and not line.startswith("#"))
+    assert example["KIONGA_SECRETS"] == "openbao"
 
 
 @pytest.mark.parametrize("name", OWNED)
@@ -328,6 +366,20 @@ def test_local_up_keeps_generated_secrets_by_default_and_remembers_openbao(check
     assert source(checkout, 'select_secrets_mode ""; echo "$SECRETS_MODE"', KIONGA_SECRETS="local").stdout.strip() == "local"
     result = source(checkout, "select_secrets_mode vault")
     assert result.returncode != 0 and "--secrets takes local or openbao" in result.stderr
+
+
+@pytest.mark.parametrize("mode,has_sandbox_token", [("local", True), ("openbao", False)])
+def test_local_secrets_keep_no_copy_of_what_openbao_owns(checkout, mode, has_sandbox_token):
+    bin_dir = checkout / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text("#!/bin/sh\nexit 1\n")  # no engine, no existing volume
+    (bin_dir / "docker").chmod(0o755)
+    result = source(checkout, f"select_secrets_mode {mode} && ensure_local_secrets",
+                    PATH=f"{bin_dir}:{os.environ['PATH']}", KIONGA_ENGINE="docker")
+    assert result.returncode == 0, result.stderr
+    names = [line.split("=", 1)[0] for line in (checkout / ".local-state/secrets.env").read_text().splitlines()]
+    assert ("KIONGA_SANDBOX_TOKEN" in names) == has_sandbox_token
+    assert "POSTGRES_PASSWORD" in names and "TRACE_PROXY_KEYS" in names
 
 
 def test_local_up_parses_the_secrets_flag_before_touching_the_engine(checkout):
@@ -457,8 +509,10 @@ def test_public_up_refuses_an_owned_secret_in_env_before_starting_anything(tmp_p
     assert SECRET_VALUE not in result.stdout + result.stderr and calls == []
 
 
-def test_public_up_env_mode_never_touches_openbao(tmp_path):
-    result, calls = public_up(tmp_path, PUBLIC_ENV)
+@pytest.mark.parametrize("unset", [False, True])
+def test_public_up_env_mode_never_touches_openbao(tmp_path, unset):
+    env = {k: v for k, v in PUBLIC_ENV.items() if not (unset and k == "KIONGA_SECRETS")}
+    result, calls = public_up(tmp_path, env)
     assert result.returncode == 0, result.stderr
     assert "public preflight: ok (secrets: env)" in result.stdout
     assert calls[:3] == [f"docker compose -f compose.yaml -f compose.public.yaml {step} marker=unset" for step in ("config --quiet", "build", "up -d")]
