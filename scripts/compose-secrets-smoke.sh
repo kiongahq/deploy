@@ -120,6 +120,18 @@ bash "$ROOT/scripts/openbao-bootstrap.sh" status --compose kionga | grep -qx 'op
 if compose exec -T openbao sh -c 'ps -o args 2>/dev/null || cat /proc/1/cmdline' | grep -q -- '-dev'; then
   smoke_fail "OpenBao runs in dev mode"
 fi
+# vm/up.py and the commands it prints reach the single-server stack the same way:
+# `docker compose -p PROJECT exec|ps`, with no Compose file. Prove that reads no
+# file: from the repository root an unset POSTGRES_PASSWORD would stop any
+# command that loaded compose.yaml, and the scratch directory has no file at all.
+for dir in "$ROOT" "$WORK"; do
+  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" KIONGA_COMPOSE="docker compose" \
+      bash "$ROOT/scripts/openbao-bootstrap.sh" status --compose kionga ) | grep -qx 'openbao initialized=true sealed=false' ||
+    smoke_fail "the bootstrap could not reach the project by name alone from $dir"
+  ( cd "$dir" && env -i PATH="$PATH" HOME="$HOME" docker compose -p kionga ps --status running --services ) | grep -qx openbao ||
+    smoke_fail "compose ps could not list the project by name alone from $dir"
+done
+echo "the bootstrap reaches a Compose project by name alone, reading no Compose file"
 before="$(fingerprint)" || exit 1
 
 step "Bootstrapping OpenBao again: nothing may change"
