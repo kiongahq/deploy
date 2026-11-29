@@ -7,12 +7,15 @@ the JSON file named by BAO_STUB_STATE; called as `kubectl` it lists server pods,
 answers waits and secret reads, and runs `exec ... -- CMD` locally so the
 in-pod `sh -c ... bao` wrapper reaches the stub `bao`; called as `docker` it
 answers `compose -p PROJECT ps` and runs `compose -p PROJECT exec -T SERVICE CMD`
-the same way. Every call is appended
+the same way. `operator raft snapshot save PATH` and `restore PATH` open PATH the
+way the real CLI does (save truncates and writes a gzip archive of the KV data,
+restore reads one back), so /dev/stdout and /dev/stdin carry it. Every call is appended
 to BAO_STUB_LOG as JSON: argv, the pod, whether a token was presented, and the
 size of stdin (never its content).
 """
 
 import base64
+import gzip
 import json
 import os
 import secrets
@@ -54,6 +57,10 @@ def kubectl(argv):
         return 0
     if args[:2] == ["get", "pods"]:
         state = load()
+        selector = args[args.index("-l") + 1] if "-l" in args else ""
+        if "openbao-active=true" in selector:
+            print(state.get("active", state["pods"][0]))
+            return 0
         running = state.get("running", state["pods"]) if "--field-selector=status.phase=Running" in args else state["pods"]
         print("\n".join(running))
         return 0
@@ -150,10 +157,38 @@ def parse_fields(items, stdin):
     return data
 
 
+def snapshot(state, pod, token, argv):
+    """operator raft snapshot save|restore [-force] PATH, opening PATH as bao does."""
+    words = [a for a in argv if not a.startswith("-")]
+    log({"tool": "bao", "pod": pod, "argv": argv, "token": bool(token), "stdin_bytes": 0,
+         "addr": os.environ.get("BAO_ADDR", "")})
+    if state["sealed"].get(pod, False):
+        fail("Error: Vault is sealed")
+    if token != state.get("root"):
+        fail("Error: permission denied")
+    if state.get("snapshot_fails"):
+        fail("Error taking the snapshot: incomplete snapshot, unable to read SHA256SUMS.sealed file")
+    if words[3] == "save":
+        payload = gzip.compress(json.dumps({"cluster": state.get("cluster", "one"), "kv": state["kv"]}).encode())
+        with open(words[4], "wb") as out:  # O_CREATE|O_WRONLY|O_TRUNC, as the CLI
+            out.write(payload)
+        return 0
+    with open(words[4], "rb") as source:
+        data = json.loads(gzip.decompress(source.read()))
+    if data["cluster"] != state.get("cluster", "one") and "-force" not in argv:
+        fail("Error installing the snapshot: snapshot is from a different cluster; use -force")
+    state["kv"] = data["kv"]
+    state["restored_bytes"] = len(json.dumps(data))
+    save(state)
+    return 0
+
+
 def bao(argv):
     state = load()
     pod = os.environ.get("BAO_STUB_POD", "external")
     token = os.environ.get("BAO_TOKEN", "")
+    if argv[:3] == ["operator", "raft", "snapshot"]:
+        return snapshot(state, pod, token, argv)
     stdin = "" if sys.stdin.isatty() else sys.stdin.read()
     log({"tool": "bao", "pod": pod, "argv": argv, "token": bool(token), "stdin_bytes": len(stdin),
          "addr": os.environ.get("BAO_ADDR", "")})
