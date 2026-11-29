@@ -228,6 +228,9 @@ def test_job_names_stay_valid_and_unique_per_mode_and_directory(tmp_path):
             assert built["metadata"]["labels"]["kionga.dev/rewrap-job-dir"] == job_dir
             names[(mode, job_dir)] = name
     assert len(set(names.values())) == len(names), "two runs share a Job name"
+    # Two long releases in one namespace that share the kept prefix.
+    other = job(render_release(tmp_path, "r" * 52 + "x", {"enabled": True, "mode": "apply", "jobDir": "run-1"}))
+    assert other["metadata"]["name"] != names[("apply", "run-1")]
     # Short names stay readable.
     assert job(rewrap(tmp_path, "apply", "run-1"))["metadata"]["name"] == "kionga-rewrap-apply-run-1"
 
