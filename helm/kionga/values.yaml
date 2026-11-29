@@ -295,7 +295,8 @@ secretStore:
 #   mode=dry-run jobDir=2026-11-29-plan   then mode=report jobDir=2026-11-29-plan
 #   mode=apply   jobDir=2026-11-29-apply  then mode=report jobDir=2026-11-29-apply
 #   if needed: mode=restore jobDir=2026-11-29-apply (reads its applied.jsonl)
-# Logs: kubectl logs job/<release>-rewrap-<mode>-<jobDir>. Set enabled=false
+# Logs: kubectl logs job/<release>-rewrap-<mode>-<jobDir> (or find it with
+# -l kionga.dev/rewrap-job-dir=<jobDir> when the name is hashed). Set enabled=false
 # when done; the claim the chart created is kept (helm.sh/resource-policy).
 credentialRewrap:
   enabled: false
