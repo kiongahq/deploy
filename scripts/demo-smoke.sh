@@ -47,6 +47,7 @@ bad()  { FAIL=$((FAIL+1)); say "  ✗ $*"; }
 skip() { SKIP=$((SKIP+1)); say "  - $* (skipped)"; }
 
 jqget() { python3 -c "import sys,json;d=json.load(sys.stdin);print(eval(sys.argv[1]))" "$1" 2>/dev/null; }
+jsonstr() { python3 -c "import sys,json;print(json.dumps(sys.argv[1]))" "$1"; }
 
 say "== 1. control plane"
 health=$(curl -sf "$GATEWAY/api/v1/health" | jqget "d['status']")
@@ -104,7 +105,7 @@ for tool in feature_store_lookup kb_search; do
   fi
 done
 agent_id=$(curl -sf -X POST "$GATEWAY/api/v1/agents" \
-  -d "{\"project_id\":\"$project_id\",\"name\":\"customer-support\",\"version\":\"1.0\",\"image\":\"kionga/agent-runtime\",\"graph_module\":\"agents.customer_support.graph:build\",\"llm_backend\":\"${KIONGA_LLM_BACKEND:-mock}\",\"tools\":[\"feature_store_lookup\",\"kb_search\"]}" | jqget "d['id']")
+  -d "{\"project_id\":\"$project_id\",\"name\":\"customer-support\",\"version\":\"1.0\",\"image\":\"kionga/agent-runtime\",\"graph_module\":\"agents.customer_support.graph:build\",\"llm_backend\":$(jsonstr "${KIONGA_LLM_BACKEND:-mock}"),\"tools\":[\"feature_store_lookup\",\"kb_search\"]}" | jqget "d['id']")
 if [[ -z "$agent_id" ]]; then
   bad "agent deployment"
 else

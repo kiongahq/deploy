@@ -7,10 +7,13 @@ every write while its reads still pass. That is how the Pressure lane went red."
 
 import json
 import os
+import re
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +43,7 @@ POST_ROUTES = {
 class Gateway(BaseHTTPRequestHandler):
     seen = []
     sessions = []
+    bodies = []
 
     def log_message(self, *args):
         pass
@@ -68,17 +72,43 @@ class Gateway(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/auth/local/login":
             return self.reply(303, {}, [("Set-Cookie", "kionga_local_session=stub; Path=/; HttpOnly")])
-        media = (self.headers.get("Content-Type") or "").split(";")[0].strip()
-        if path.startswith("/api/") and length and media != "application/json":
+        if path.startswith("/api/") and not json_declared(self.headers.get("Content-Type"), length):
             return self.reply(415, {"error": "unsupported_media_type"})
+        if path.startswith("/api/") and raw:
+            try:
+                Gateway.bodies.append((path, json.loads(raw)))
+            except ValueError:
+                return self.reply(400, {"error": "invalid_request"})
         if path == "/api/v1/agents/agent-1/invoke":
             Gateway.sessions.append(json.loads(raw)["session_id"])
         body = POST_ROUTES.get(path)
         self.reply(201, body) if body is not None else self.reply(404, {"error": "not_found"})
 
 
-def run_smoke(tmp_path):
+TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+def json_declared(value, length):
+    """The gateway's requireJSON (platform go/internal/httpapi/csrf.go): no
+    Content-Type and no body passes; otherwise the header must parse as a media
+    type (mime.ParseMediaType) whose type is application/json. A non-JSON type is
+    refused even when the body is empty."""
+    if not value and length == 0:
+        return True
+    media, _, params = (value or "").partition(";")
+    kind, slash, sub = media.strip().partition("/")
+    if not (slash and TOKEN.fullmatch(kind) and TOKEN.fullmatch(sub)):
+        return False
+    for param in filter(None, (p.strip() for p in params.split(";"))):
+        key, eq, val = param.partition("=")
+        if not (eq and TOKEN.fullmatch(key.strip()) and (TOKEN.fullmatch(val.strip()) or re.fullmatch(r'"[^"]*"', val.strip()))):
+            return False
+    return f"{kind}/{sub}".lower() == "application/json"
+
+
+def run_smoke(tmp_path, **extra_env):
     Gateway.seen = []
+    Gateway.bodies = []
     Gateway.sessions = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -93,6 +123,7 @@ def run_smoke(tmp_path):
         (bin_dir / name).chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k not in {"KIONGA_TOKEN", "KIONGA_SECRETS"}}
     env.update(GATEWAY=url, FEATURES=url, KIONGA_ENGINE="docker", PATH=f"{bin_dir}:{env['PATH']}")
+    env.update(extra_env)
     try:
         result = subprocess.run(["bash", str(ROOT / "scripts/demo-smoke.sh")], env=env,
                                 capture_output=True, text=True, timeout=60)
@@ -115,3 +146,28 @@ def test_smoke_writes_are_sent_as_json(tmp_path):
                                              "/api/v1/models/model-1/deploy"}
     assert all(entry[3] == "application/json" for entry in writes), writes
     assert "0 failed" in output and code == 0, output
+
+
+def test_an_llm_backend_with_json_characters_still_sends_valid_json(tmp_path):
+    backend = 'mock"\\x'
+    code, output = run_smoke(tmp_path, KIONGA_LLM_BACKEND=backend)
+    assert [entry for entry in Gateway.seen if entry[2] == 400] == [], output
+    agents = [body for path, body in Gateway.bodies if path == "/api/v1/agents"]
+    assert agents and agents[0]["llm_backend"] == backend, output
+    assert code == 0, output
+
+
+@pytest.mark.parametrize(("value", "length", "accepted"), [
+    (None, 0, True),
+    ("application/json", 2, True),
+    ("Application/JSON; charset=utf-8", 2, True),
+    ('application/json; charset="utf-8"', 2, True),
+    ("application/x-www-form-urlencoded", 2, False),
+    ("application/x-www-form-urlencoded", 0, False),
+    (None, 2, False),
+    ("application/json; charset", 2, False),
+    ("application/json;;=x", 2, False),
+    ("application", 2, False),
+])
+def test_the_stub_applies_the_gateways_json_rule(value, length, accepted):
+    assert json_declared(value, length) is accepted
