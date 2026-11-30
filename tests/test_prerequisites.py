@@ -156,3 +156,69 @@ def test_extra_openbao_values_come_after_the_defaults(tmp_path):
     openbao = next(c for c in commands("--openbao-values", str(extra)) if c.startswith("helm upgrade --install openbao "))
     assert openbao.index("openbao-values.yaml") < openbao.index(str(extra))
     assert dry_run("--openbao-values", str(tmp_path / "missing.yaml")).returncode == 2
+
+
+def test_kserve_runtime_configs_wait_for_the_webhook():
+    # helm --wait saw the webhook pod Ready while its Service still refused
+    # connections, so the runtime configs failed (deploy e2e run 46492647567).
+    order = commands()
+    resources = next(i for i, c in enumerate(order) if c.startswith("helm upgrade --install kserve-resources"))
+    wait = next(i for i, c in enumerate(order) if c.startswith("kubectl apply --dry-run=server -f - (ClusterServingRuntime probe"))
+    runtimes = next(i for i, c in enumerate(order) if c.startswith("helm upgrade --install kserve-runtime-configs"))
+    assert resources < wait < runtimes
+    assert not any("ClusterServingRuntime probe" in c for c in commands("--skip", "kserve"))
+    assert any(c.startswith("kubectl --context kind-x apply --dry-run=server -f - (ClusterServingRuntime probe")
+               for c in commands("--kube-context", "kind-x"))
+
+
+def stubbed_install(tmp_path, refusals):
+    """Run the real install of KServe alone against stub helm and kubectl. The
+    stub kubectl refuses `refusals` server-side dry runs, then admits them."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "calls.log"
+    (bin_dir / "helm").write_text(f'#!/bin/sh\necho "helm $*" >> {log}\n')
+    (bin_dir / "kubectl").write_text(f'''#!/bin/sh
+echo "kubectl $*" >> {log}
+case "$*" in *--dry-run=server*)
+  cat > {tmp_path}/probe.yaml
+  n=$(cat {tmp_path}/refused 2>/dev/null || echo 0)
+  if [ "$n" -lt {refusals} ]; then echo $((n + 1)) > {tmp_path}/refused
+    echo 'Error: failed calling webhook "clusterservingruntime.kserve-webhook-server.validator": connect: connection refused' >&2
+    exit 1; fi;;
+esac
+''')
+    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    for name in ("helm", "kubectl", "sleep"):
+        (bin_dir / name).chmod(0o755)
+    skips = [a for name in ("cert-manager", "keda", "keda-http", "openbao", "external-secrets", "reloader")
+             for a in ("--skip", name)]
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    result = subprocess.run(["bash", str(SCRIPT), "--kube-context", "kind-x", *skips],
+                            capture_output=True, text=True, env=env, timeout=60)
+    return result, log.read_text().splitlines()
+
+
+def test_install_retries_until_the_kserve_webhook_answers(tmp_path):
+    result, calls = stubbed_install(tmp_path, refusals=3)
+    assert result.returncode == 0, result.stderr
+    assert "KServe webhook is answering (attempt 4)" in result.stdout
+    probes = [i for i, c in enumerate(calls) if "--dry-run=server" in c]
+    runtimes = next(i for i, c in enumerate(calls) if "kserve-runtime-configs" in c)
+    assert len(probes) == 4 and probes[-1] < runtimes
+    assert all("--context kind-x" in calls[i] for i in probes)
+    assert all("apply --dry-run=server -f -" in calls[i] for i in probes)
+    probe = yaml.safe_load((tmp_path / "probe.yaml").read_text())
+    # The fields KServe v1alpha1 requires, so a ready webhook admits the probe.
+    assert probe["apiVersion"] == "serving.kserve.io/v1alpha1"
+    assert probe["kind"] == "ClusterServingRuntime"
+    assert probe["spec"]["supportedModelFormats"][0]["name"]
+    container = probe["spec"]["containers"][0]
+    assert container["name"] == "kserve-container" and container["image"]
+
+
+def test_install_stops_when_the_kserve_webhook_never_answers(tmp_path):
+    result, calls = stubbed_install(tmp_path, refusals=1000)
+    assert result.returncode != 0
+    assert "did not answer within 5 minutes" in result.stderr
+    assert not any("kserve-runtime-configs" in c for c in calls)
