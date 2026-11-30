@@ -317,10 +317,7 @@ def test_application_pods_accept_only_ingress_controller_interceptor_and_gateway
     assert peers[1]["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "keda"}
     assert peers[1]["podSelector"]["matchLabels"] == {"app.kubernetes.io/component": "interceptor", "app.kubernetes.io/name": "http-add-on"}
     assert peers[2]["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "gateway"
-    # Function schedule pods in the same namespace call CPU-scaled functions on their Service.
-    assert peers[3] == {"podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "kionga-operator",
-                                                        "kionga.dev/component": "function-schedule"}}}
-    assert len(peers) == 4, "nothing else may reach application pods"
+    assert len(peers) == 3, "nothing else may reach application pods"
     assert policy["egress"][0]["ports"][0] == {"port": 53, "protocol": "UDP"}
     assert policy["egress"][1] == {"to": [{"ipBlock": {"cidr": "203.0.113.0/24"}}]}
     control = find(docs, "NetworkPolicy", "kionga-control")["spec"]
@@ -356,13 +353,23 @@ def test_function_schedule_pods_reach_only_dns_the_interceptor_and_functions(tmp
                                                                    "app.kubernetes.io/name": "http-add-on"}}}],
                            "ports": [{"port": 8080}]}
     assert functions == {"to": [{"podSelector": {"matchLabels": {"kionga.dev/component": "function"}}}]}
+    # Schedule pods may reach function pods, never application pods.
+    allowed = find(docs, "NetworkPolicy", "kionga-functions-from-schedules", "kionga-workloads")["spec"]
+    assert allowed["podSelector"] == {"matchLabels": {"kionga.dev/component": "function"}}
+    assert allowed["policyTypes"] == ["Ingress"] and "egress" not in allowed
+    assert allowed["ingress"] == [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "kionga-operator",
+                                                                             "kionga.dev/component": "function-schedule"}}}]}]
+    schedule_peer = {"podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "kionga-operator",
+                                                     "kionga.dev/component": "function-schedule"}}}
+    for policy in (d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] != "kionga-functions-from-schedules"):
+        for rule in policy["spec"].get("ingress") or []:
+            assert schedule_peer not in rule.get("from", []), policy["metadata"]["name"]
 
 
 def test_function_schedules_need_functions_enabled(tmp_path):
     docs = render_chart(tmp_path, **dict(ON, functions={"enabled": False}))
-    assert not [d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "kionga-function-schedules"]
-    peers = find(docs, "NetworkPolicy", "kionga-applications", "kionga-workloads")["spec"]["ingress"][0]["from"]
-    assert len(peers) == 3, "no schedule pods without functions"
+    assert not [d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] in
+                ("kionga-function-schedules", "kionga-functions-from-schedules")]
 
 
 def test_operator_runs_function_schedules_with_its_own_image(tmp_path):
