@@ -225,7 +225,7 @@ def test_drive_load_stops_when_told_and_reports_its_rate():
     assert result.summary().startswith(f"{result.sent}/{result.sent} requests OK in ")
 
 
-KEDA_HPA = {"metadata": {"name": "keda-hpa-e2e-load", "ownerReferences": [{"kind": "ScaledObject", "name": "e2e-load"}]},
+KEDA_HPA = {"metadata": {"name": "keda-hpa-e2e-load-so", "ownerReferences": [{"kind": "ScaledObject", "name": "e2e-load-so"}]},
             "spec": {"metrics": [{"type": "External", "external": {"target": {"type": "AverageValue", "averageValue": "1"}}}]},
             "status": {"currentReplicas": 1, "desiredReplicas": 4,
                        "currentMetrics": [{"type": "External", "external": {"current": {"averageValue": "52"}}}],
@@ -258,9 +258,14 @@ def test_load_app_holds_each_request_on_a_non_root_port_matching_the_spec():
     assert spec["replicas"]["max"] > spec["replicas"]["min"] == 1
 
 
+def event(kind, name, reason):
+    return {"involvedObject": {"kind": kind, "name": name}, "type": "Warning", "reason": reason, "message": "m"}
+
+
 class ScaleKube:
-    """The objects step_scale_up reads, with the Deployment's desired replicas
-    rising to `scale_to` on the `scale_after`th read (never when 0)."""
+    """The objects step_scale_up reads, with generated names that differ from
+    the application's, and the Deployment's desired replicas rising to
+    `scale_to` on the `scale_after`th read (never when 0)."""
 
     def __init__(self, scale_after=0, scale_to=4):
         self.reads, self.scale_after, self.scale_to, self.applied = 0, scale_after, scale_to, []
@@ -272,34 +277,44 @@ class ScaleKube:
         return ready()
 
     def items(self, kind, namespace=None):
-        owner = [{"kind": "KiongaApplication", "name": "e2e-load"}]
         if kind == "deployments":
             self.reads += 1
             desired = self.scale_to if self.scale_after and self.reads >= self.scale_after else 1
-            return [{"metadata": {"name": "e2e-load", "ownerReferences": owner},
+            return [{"metadata": {"name": "e2e-load", "ownerReferences": [{"kind": "KiongaApplication", "name": "e2e-load"}]},
                      "spec": {"replicas": desired, "selector": {"matchLabels": {"app": "e2e-load"}}}, "status": {"readyReplicas": 1}}]
-        if kind == "horizontalpodautoscalers":
-            return [KEDA_HPA]
-        if kind == "events":
-            return [{"involvedObject": {"kind": "HorizontalPodAutoscaler", "name": "keda-hpa-e2e-load"}, "type": "Warning",
-                     "reason": "FailedGetExternalMetric", "message": "no metric"}]
-        return [{"metadata": {"name": "e2e-load", "ownerReferences": owner}, "status": {}}]
+        return {
+            "httpscaledobjects.http.keda.sh": [{"metadata": {"name": "e2e-load-httpso", "ownerReferences": [{"kind": "KiongaApplication", "name": "e2e-load"}]},
+                                                "status": {"conditions": [{"type": "Ready", "status": "True", "reason": "Reconciled"}]}}],
+            "scaledobjects.keda.sh": [{"metadata": {"name": "e2e-load-so", "ownerReferences": [{"kind": "HTTPScaledObject", "name": "e2e-load-httpso"}]},
+                                       "status": {"conditions": [{"type": "Active", "status": "False", "reason": "ScalerNotActive"}]}}],
+            "horizontalpodautoscalers": [KEDA_HPA],
+            "replicasets": [{"metadata": {"name": "e2e-load-7d9", "ownerReferences": [{"kind": "Deployment", "name": "e2e-load"}]}},
+                            {"metadata": {"name": "e2e-load-other-1", "ownerReferences": [{"kind": "Deployment", "name": "e2e-load-other"}]}}],
+            "events": [event("HorizontalPodAutoscaler", "keda-hpa-e2e-load-so", "FailedGetExternalMetric"),
+                       event("ScaledObject", "e2e-load-so", "KEDAScalerFailed"), event("ReplicaSet", "e2e-load-7d9", "SuccessfulCreate"),
+                       event("Pod", "e2e-load-7d9-x", "Pulled"), event("Pod", "e2e-load-other-1-y", "Unrelated")],
+        }[kind]
 
     def run(self, *args, namespace=None):
-        return "e2e-load-1   1/1   Running"
+        if args[:2] == ("get", "pods") and "json" in args:
+            return json.dumps({"items": [{"metadata": {"name": "e2e-load-7d9-x"}, "status": {"phase": "Running"}, "spec": {"nodeName": "w1"}}]})
+        return "keda-add-ons-http-interceptor-1   1/1   Running"
 
 
 class RecordingHttp:
-    def __init__(self):
-        self.urls = []
+    """Answers 200, holding a request for its ?wait= duration unless `ignore_wait`."""
+
+    def __init__(self, ignore_wait=False):
+        self.urls, self.ignore_wait = [], ignore_wait
 
     def request(self, method, url, timeout=30, **_):
         self.urls.append(url)
-        e2e.time.sleep(0.001)
+        wait = e2e.urllib.parse.parse_qs(e2e.urllib.parse.urlsplit(url).query).get("wait")
+        e2e.time.sleep(int(wait[0].removesuffix("ms")) / 1000 if wait and not self.ignore_wait else 0.001)
         return 200, "Hostname: e2e-load"
 
 
-def scale_runner(kube, monkeypatch):
+def scale_runner(kube, monkeypatch, http=None):
     settings = e2e.Settings(context="c", namespace="kionga-workloads", base_domain="apps.example", gateway_url="g", ca_file=None,
                             agent_image="a", local_user="u", local_password="p", model_name="m", model_version="1")
     real_poll = e2e.poll
@@ -308,7 +323,8 @@ def scale_runner(kube, monkeypatch):
         clock = FakeClock()
         return real_poll(check, timeout, interval, clock=clock, sleep=lambda s: (clock.sleep(s), e2e.time.sleep(0.01)), **kwargs)
     monkeypatch.setattr(e2e, "poll", fast_poll)
-    return e2e.Runner(settings, kube, RecordingHttp())
+    monkeypatch.setattr(e2e, "LOAD_HOLD_SECONDS", 0.02)
+    return e2e.Runner(settings, kube, http or RecordingHttp())
 
 
 def test_scale_up_loads_its_own_slow_application_and_stops_once_scaled(monkeypatch):
@@ -320,7 +336,14 @@ def test_scale_up_loads_its_own_slow_application_and_stops_once_scaled(monkeypat
     assert kube.applied == [e2e.load_app_manifest(runner.s)]
     assert detail.startswith("replicas 1 -> 4 after ") and "requests OK" in detail
     load = [url for url in runner.http.urls if "?" in url]
-    assert load and set(load) == {f"https://e2e-load.apps.example/?wait={e2e.LOAD_HOLD}"}
+    assert len(load) > 1 and set(load) == {"https://e2e-load.apps.example/?wait=20ms"}
+
+
+def test_scale_up_refuses_an_upstream_that_does_not_hold_requests(monkeypatch):
+    runner = scale_runner(ScaleKube(scale_after=1), monkeypatch, RecordingHttp(ignore_wait=True))
+    with pytest.raises(e2e.StepFailed, match=r"answered in 0\.\d+s, sooner than the 0\.02s hold"):
+        runner.step_scale_up()
+    assert sum("?" in url for url in runner.http.urls) == 1, "no load is sent"
 
 
 def test_scale_up_failure_reports_load_timeline_and_scaler_state(monkeypatch):
@@ -332,17 +355,21 @@ def test_scale_up_failure_reports_load_timeline_and_scaler_state(monkeypatch):
     assert "waiting for more than 1 replicas under load" in message
     assert "\nload: " in message and "requests OK in" in message
     assert "timeline: 0s desired=1 ready=1 metric=52/1" in message
-    assert "HPA: keda-hpa-e2e-load: current=1 desired=4" in message
-    assert "FailedGetExternalMetric" in message and "Pods: e2e-load-1" in message
+    assert "ScaledObject: phase=? Active=False(ScalerNotActive: )" in message
+    assert "HPA: keda-hpa-e2e-load-so: current=1 desired=4" in message
+    assert "Pods: e2e-load-7d9-x Running on w1" in message
+    for reason in ("FailedGetExternalMetric", "KEDAScalerFailed", "SuccessfulCreate", "Pulled"):
+        assert reason in message
+    assert "Unrelated" not in message
 
 
 def test_little_law_keeps_the_in_flight_count_far_above_the_scaling_threshold():
     """The numbers the scale-up step depends on: LOAD_CLIENTS clients each
-    holding a request for LOAD_HOLD, against up to 0.5 s of client overhead per
-    request, keep at least LOAD_CLIENTS x hold / (hold + 0.5) in flight. The HPA
-    adds a replica only above target x 1.1 per replica; require 5x that at the
-    maximum replica count so a single scaler read anywhere in the window scales."""
-    hold = float(e2e.LOAD_HOLD.removesuffix("ms")) / 1000
+    holding a request for LOAD_HOLD_SECONDS, against up to 0.5 s of client
+    overhead per request, keep at least LOAD_CLIENTS x hold / (hold + 0.5) in
+    flight. The HPA adds a replica only above target x 1.1 per replica; require
+    5x that at the maximum replica count so any single scaler read scales."""
+    hold = e2e.LOAD_HOLD_SECONDS
     in_flight = e2e.LOAD_CLIENTS * hold / (hold + 0.5)
     spec = e2e.load_app_manifest(e2e.Settings(context="c", namespace="n", base_domain="d", gateway_url="g", ca_file=None, agent_image="a",
                                               local_user="u", local_password="p", model_name="m", model_version="1"))["spec"]
