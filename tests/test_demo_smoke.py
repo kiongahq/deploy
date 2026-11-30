@@ -85,25 +85,88 @@ class Gateway(BaseHTTPRequestHandler):
         self.reply(201, body) if body is not None else self.reply(404, {"error": "not_found"})
 
 
-TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+TSPECIALS = set('()<>@,;:\\"/[]?=')
+
+
+def token_end(v):
+    """Length of the RFC 1521 token at the start of v (Go mime.consumeToken)."""
+    for i, ch in enumerate(v):
+        if not (0x20 < ord(ch) < 0x7F) or ch in TSPECIALS:
+            return i
+    return len(v)
+
+
+def consume_value(v):
+    """Go mime.consumeValue: a token, or a quoted string with backslash escapes
+    of tspecials. Returns (value, rest); ("", v) when nothing was consumed."""
+    if not v or v[0] != '"':
+        n = token_end(v)
+        return v[:n], v[n:]
+    out, i = [], 1
+    while i < len(v):
+        ch = v[i]
+        if ch == '"':
+            return "".join(out), v[i + 1:]
+        if ch == "\\" and i + 1 < len(v) and v[i + 1] in TSPECIALS:
+            out.append(v[i + 1])
+            i += 2
+            continue
+        if ch in "\r\n":
+            return "", v
+        out.append(ch)
+        i += 1
+    return "", v
+
+
+def consume_param(v):
+    """Go mime.consumeMediaParam: returns (key, rest) or ("", v) on no parameter."""
+    rest = v.lstrip()
+    if not rest.startswith(";"):
+        return "", v
+    rest = rest[1:].lstrip()
+    n = token_end(rest)
+    key, rest = rest[:n].lower(), rest[n:]
+    if not key:
+        return "", v
+    rest = rest.lstrip()
+    if not rest.startswith("="):
+        return "", v
+    rest = rest[1:].lstrip()
+    value, after = consume_value(rest)
+    if value == "" and after == rest:
+        return "", v
+    return key, after
 
 
 def json_declared(value, length):
     """The gateway's requireJSON (platform go/internal/httpapi/csrf.go): no
-    Content-Type and no body passes; otherwise the header must parse as a media
-    type (mime.ParseMediaType) whose type is application/json. A non-JSON type is
-    refused even when the body is empty."""
+    Content-Type and no body passes; otherwise the header must parse with Go's
+    mime.ParseMediaType rules (ported above, without RFC 2231 continuations,
+    which the smoke never sends) to the type application/json. A non-JSON type
+    is refused even when the body is empty."""
     if not value and length == 0:
         return True
-    media, _, params = (value or "").partition(";")
-    kind, slash, sub = media.strip().partition("/")
-    if not (slash and TOKEN.fullmatch(kind) and TOKEN.fullmatch(sub)):
+    value = value or ""
+    base, _, _ = value.partition(";")
+    media = base.strip().lower()
+    n = token_end(media)
+    if n == 0 or (media[n:] and not (media[n:].startswith("/") and token_end(media[n + 1:]) == len(media[n + 1:]) > 0)):
         return False
-    for param in filter(None, (p.strip() for p in params.split(";"))):
-        key, eq, val = param.partition("=")
-        if not (eq and TOKEN.fullmatch(key.strip()) and (TOKEN.fullmatch(val.strip()) or re.fullmatch(r'"[^"]*"', val.strip()))):
+    v, seen = value[value.index(";"):] if ";" in value else "", set()
+    while True:
+        v = v.lstrip()
+        if not v:
+            break
+        key, rest = consume_param(v)
+        if not key:
+            if rest.strip() == ";":  # Go ignores one trailing semicolon
+                break
             return False
-    return f"{kind}/{sub}".lower() == "application/json"
+        if key in seen:
+            return False
+        seen.add(key)
+        v = rest
+    return media == "application/json"
 
 
 def run_smoke(tmp_path, **extra_env):
@@ -168,6 +231,12 @@ def test_an_llm_backend_with_json_characters_still_sends_valid_json(tmp_path):
     ("application/json; charset", 2, False),
     ("application/json;;=x", 2, False),
     ("application", 2, False),
+    ("application/json;", 2, True),
+    ("application/json;;", 2, False),
+    ('application/json; charset="ut\\"f-8"', 2, True),
+    ('application/json; charset="utf-8', 2, False),
+    ("application/json; charset=utf-8; charset=ascii", 2, False),
+    ("application/json/x", 2, False),
 ])
 def test_the_stub_applies_the_gateways_json_rule(value, length, accepted):
     assert json_declared(value, length) is accepted
