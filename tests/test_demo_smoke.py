@@ -85,6 +85,25 @@ class Gateway(BaseHTTPRequestHandler):
         self.reply(201, body) if body is not None else self.reply(404, {"error": "not_found"})
 
 
+# Go unicode.IsSpace: Latin-1 spaces plus the Unicode White_Space characters.
+GO_SPACE = set("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000") | {chr(c) for c in range(0x2000, 0x200B)}
+
+
+def lstrip_go(v):
+    i = 0
+    while i < len(v) and v[i] in GO_SPACE:
+        i += 1
+    return v[i:]
+
+
+def strip_go(v):
+    v = lstrip_go(v)
+    j = len(v)
+    while j and v[j - 1] in GO_SPACE:
+        j -= 1
+    return v[:j]
+
+
 TSPECIALS = set('()<>@,;:\\"/[]?=')
 
 
@@ -119,23 +138,23 @@ def consume_value(v):
 
 
 def consume_param(v):
-    """Go mime.consumeMediaParam: returns (key, rest) or ("", v) on no parameter."""
-    rest = v.lstrip()
+    """Go mime.consumeMediaParam: returns (key, value, rest), key "" on no parameter."""
+    rest = lstrip_go(v)
     if not rest.startswith(";"):
-        return "", v
-    rest = rest[1:].lstrip()
+        return "", "", v
+    rest = lstrip_go(rest[1:])
     n = token_end(rest)
     key, rest = rest[:n].lower(), rest[n:]
     if not key:
-        return "", v
-    rest = rest.lstrip()
+        return "", "", v
+    rest = lstrip_go(rest)
     if not rest.startswith("="):
-        return "", v
-    rest = rest[1:].lstrip()
+        return "", "", v
+    rest = lstrip_go(rest[1:])
     value, after = consume_value(rest)
     if value == "" and after == rest:
-        return "", v
-    return key, after
+        return "", "", v
+    return key, value, after
 
 
 def json_declared(value, length):
@@ -148,23 +167,22 @@ def json_declared(value, length):
         return True
     value = value or ""
     base, _, _ = value.partition(";")
-    media = base.strip().lower()
+    media = strip_go(base).lower()
     n = token_end(media)
     if n == 0 or (media[n:] and not (media[n:].startswith("/") and token_end(media[n + 1:]) == len(media[n + 1:]) > 0)):
         return False
-    v, seen = value[value.index(";"):] if ";" in value else "", set()
+    v, seen = value[value.index(";"):] if ";" in value else "", {}
     while True:
-        v = v.lstrip()
+        v = lstrip_go(v)
         if not v:
             break
-        key, rest = consume_param(v)
+        key, val, rest = consume_param(v)
         if not key:
-            if rest.strip() == ";":  # Go ignores one trailing semicolon
+            if strip_go(rest) == ";":  # Go ignores one trailing semicolon
                 break
             return False
-        if key in seen:
+        if seen.setdefault(key, val) != val:  # Go allows a repeat only with the same value
             return False
-        seen.add(key)
         v = rest
     return media == "application/json"
 
@@ -237,6 +255,9 @@ def test_an_llm_backend_with_json_characters_still_sends_valid_json(tmp_path):
     ('application/json; charset="utf-8', 2, False),
     ("application/json; charset=utf-8; charset=ascii", 2, False),
     ("application/json/x", 2, False),
+    ("application/json; charset=utf-8; charset=utf-8", 2, True),
+    ("application/json;\x1ccharset=utf-8", 2, False),
+    ("application/json;\u3000charset=utf-8", 2, True),
 ])
 def test_the_stub_applies_the_gateways_json_rule(value, length, accepted):
     assert json_declared(value, length) is accepted
