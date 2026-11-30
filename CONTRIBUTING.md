@@ -19,7 +19,7 @@ mkdir kionga && cd kionga
 git clone git@github.com:kiongahq/deploy.git
 make -C deploy workspace
 cd deploy
-python -m pip install pytest pyyaml boto3
+python -m pip install pytest pyyaml boto3 mlflow==3.17.2 scikit-learn==1.7.0
 ```
 
 `make workspace` clones the component repositories into `KIONGA_SRC` (the parent
