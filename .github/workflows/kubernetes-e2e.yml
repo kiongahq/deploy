@@ -5,7 +5,9 @@ name: Kubernetes e2e
 # scripts/e2e-runtime.py (application, pod recovery, scale-up, function scale to
 # zero and wake, agent, model prediction, pipeline through the Jobs executor),
 # then the OpenBao secret steps (every platform Secret from OpenBao through
-# External Secrets, a rotated value rolls the gateway, a workload secret).
+# External Secrets, a rotated value rolls the gateway, a workload secret, the
+# credential key moved to OpenBao transit, the credentialRewrap Job, and an
+# OpenBao Raft snapshot and restore).
 # Images go to a registry on the runner only; nothing is pushed anywhere else.
 # It needs the operator controllers and the applications API in kiongahq/platform:
 # until they merge, dispatch it with platform_ref set to their branch. On a pull
@@ -35,7 +37,7 @@ on:
         default: application,recovery,scale-up,function,agent,model,pipeline
       secret_steps:
         description: Comma-separated OpenBao secret steps (empty skips them)
-        default: secrets,secret-rotation,workload-secret
+        default: secrets,secret-rotation,workload-secret,transit,rewrap,openbao-snapshot
 
 permissions:
   contents: read
@@ -111,13 +113,18 @@ jobs:
       - name: Run the OpenBao secret steps
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && (github.event_name != 'workflow_dispatch' || inputs.secret_steps != '') }}
         env:
-          SECRET_STEPS: ${{ inputs.secret_steps || 'secrets,secret-rotation,workload-secret' }}
+          SECRET_STEPS: ${{ inputs.secret_steps || 'secrets,secret-rotation,workload-secret,transit,rewrap,openbao-snapshot' }}
+        # transit and rewrap upgrade the release with the values kind-ci-up.sh
+        # installed it with; the MLflow image (python3) runs the fake providers.
         run: |
           set -a; source "$OUT/images.env"; set +a
           python3 scripts/e2e-runtime.py --context kind-kionga-e2e --namespace kionga-workloads \
             --base-domain apps.127.0.0.1.sslip.io --gateway-url https://kionga.127.0.0.1.sslip.io \
             --ca-file "$OUT/ca.crt" --agent-image "$agent_runtime" --local-password-file "$OUT/local-password" \
             --openbao-key-file "$OUT/openbao-init.json" --refresh-seconds 10 \
+            --helm-chart helm/kionga --helm-values kind/ci/values.yaml --helm-values "$OUT/images.yaml" \
+            --helm-set-file "secretStore.openbao.caBundle=$OUT/openbao-ca.crt" \
+            --fake-hub-image "$mlflow" --work-dir "$OUT" \
             --steps "$SECRET_STEPS" --report "$OUT/e2e-secrets-report.json"
       - name: Summarize
         if: always()
@@ -135,6 +142,8 @@ jobs:
           kubectl get pods -A -o wide || true
           kubectl -n reloader logs deployment/reloader-reloader --tail=100 || true
           kubectl -n external-secrets logs deployment/external-secrets --tail=100 || true
+          kubectl -n kionga-data logs deployment/kionga-fake-hubs --tail=50 || true
+          kubectl -n kionga-system get jobs,pvc -l app.kubernetes.io/instance=kionga || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

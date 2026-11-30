@@ -1,0 +1,9 @@
+# Added to kind/ci/values.yaml by the transit step of scripts/e2e-runtime.py,
+# after it stored credentials with the static key: the gateway seals with the
+# credential key in OpenBao transit (KIONGA_KEY_PROVIDER=openbao). The static
+# KIONGA_CREDENTIAL_KEY stays in components.gateway.secrets as a read key for
+# records not yet rewrapped. KIONGA_SIGNING_KEY is already there.
+secretStore:
+  openbao:
+    transit:
+      enabled: true
