@@ -19,6 +19,10 @@
 #   ca          write the OpenBao CA certificate (public) to --ca-out
 #   reload-tls  make every server reread its certificate (no sealing)
 #   status      print each server's initialized and sealed state
+#   snapshot    stream a Raft snapshot of the active server to --snapshot-file
+#               on this machine (created mode 600, never overwritten)
+#   restore     replace ALL of OpenBao's data with --snapshot-file; needs
+#               --confirm-restore
 #
 # Common options:
 #   --compose PROJECT          the openbao service of this Compose project
@@ -60,6 +64,13 @@
 #   --generate PATH/KEY=hex:N|base64:N   random value when the key is absent
 #   --rotate PATH/KEY=hex:N|base64:N     always write a new random value
 #   --overwrite                --from-dir replaces keys that exist
+# snapshot and restore options:
+#   --snapshot-file PATH       the snapshot on this machine; it never passes
+#                              through the server's /tmp
+#   --confirm-restore          restore: yes, replace everything OpenBao holds
+#   --from-other-cluster       restore a snapshot of another OpenBao cluster
+#                              (a rebuilt server); afterwards it unseals with
+#                              that cluster's key shares
 # The token comes from BAO_TOKEN, or else the root token in --key-file.
 # Secret values never reach stdout, stderr, command arguments or the cluster
 # outside OpenBao: they travel on stdin.
@@ -68,13 +79,13 @@ set -euo pipefail
 me="openbao-bootstrap"
 die() { echo "$me: $*" >&2; exit 1; }
 log() { echo "$me: $*" >&2; }
-usage() { sed -n '2,65p' "$0"; }
+usage() { sed -n '2,76p' "$0"; }
 
 command="${1:-}"
 [[ -n "$command" ]] || { usage; exit 2; }
 shift
 case "$command" in
-  all|init|unseal|configure|approle|seed|tls|ca|reload-tls|status) ;;
+  all|init|unseal|configure|approle|seed|tls|ca|reload-tls|status|snapshot|restore) ;;
   -h|--help|help) usage; exit 0 ;;
   *) echo "$me: unknown command $command" >&2; usage >&2; exit 2 ;;
 esac
@@ -88,6 +99,7 @@ kv_mount="kionga" transit_mount="transit" transit_key="kionga-credential" auth_m
 db_mount="database" db_config="kionga-postgres"
 compose_project="" compose_service="openbao" approle_mount="approle" approle_dir="" agent_paths=() rotate_secret_id=0
 tls_dir="" tls_names=() renew_tls=0
+snapshot_file="" confirm_restore=0 restore_force=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -123,6 +135,9 @@ while [[ $# -gt 0 ]]; do
     --tls-dir) tls_dir="$2"; shift 2 ;;
     --tls-name) tls_names+=("$2"); shift 2 ;;
     --renew) renew_tls=1; shift ;;
+    --snapshot-file) snapshot_file="$2"; shift 2 ;;
+    --confirm-restore) confirm_restore=1; shift ;;
+    --from-other-cluster) restore_force=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$me: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -874,6 +889,66 @@ cmd_reload_tls() {
   done < <(server_pods)
 }
 
+# active_target: the server that takes snapshots and restores (restore does not
+# follow redirects to the leader). With --compose it is the one service.
+active_target() {
+  if [[ -n "$addr" || -n "$compose_project" ]]; then
+    pick_target
+    return
+  fi
+  target="$("${kube[@]}" -n "$namespace" get pods -l app.kubernetes.io/name=openbao,component=server,openbao-active=true \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | head -n 1)"
+  [[ -n "$target" ]] || die "no active OpenBao server in namespace $namespace (label openbao-active=true); unseal first"
+}
+
+# The bao CLI opens the path it is given (save: create and truncate; restore:
+# open for reading) and streams through the API without a temporary file, so
+# /dev/stdout and /dev/stdin carry the snapshot through exec, never through the
+# server's small /tmp. The token is still the first stdin line (bao_in).
+cmd_snapshot() {
+  [[ -n "$snapshot_file" ]] || die "snapshot needs --snapshot-file PATH"
+  [[ ! -e "$snapshot_file" && ! -L "$snapshot_file" ]] || die "$snapshot_file exists; refusing to overwrite it. Pick a new path."
+  local dir
+  dir="$(dirname "$snapshot_file")"
+  [[ -d "$dir" ]] || die "directory $dir does not exist"
+  load_token
+  active_target
+  require_unsealed
+  # noclobber: created only if absent, mode 600 from the start.
+  ( umask 077; set -C; : >"$snapshot_file" ) || die "could not create $snapshot_file"
+  chmod 600 "$snapshot_file"
+  if ! bao_q "$target" operator raft snapshot save /dev/stdout >>"$snapshot_file"; then
+    rm -f -- "$snapshot_file"
+    die "snapshot failed; removed the partial $snapshot_file"
+  fi
+  # A snapshot is a gzip archive: an empty or foreign file means it failed.
+  if [[ "$(head -c 2 "$snapshot_file" | od -An -tx1 | tr -d ' \n')" != 1f8b ]]; then
+    rm -f -- "$snapshot_file"
+    die "the server returned no snapshot; removed $snapshot_file"
+  fi
+  log "snapshot of ${target:-$addr} written to $snapshot_file ($(wc -c <"$snapshot_file" | tr -d ' ') bytes, mode 600); keep it off the server, with the key shares it unseals with"
+}
+
+cmd_restore() {
+  [[ -n "$snapshot_file" ]] || die "restore needs --snapshot-file PATH"
+  [[ -f "$snapshot_file" && -s "$snapshot_file" ]] || die "no snapshot at $snapshot_file"
+  py private "$snapshot_file" || die "$snapshot_file is readable by group or others; chmod 600 it"
+  [[ "$(head -c 2 "$snapshot_file" | od -An -tx1 | tr -d ' \n')" == 1f8b ]] || die "$snapshot_file is not an OpenBao snapshot (gzip)"
+  [[ $confirm_restore -eq 1 ]] || die "restore replaces every secret, policy, role and key OpenBao holds with the snapshot's. Take a snapshot first, then rerun with --confirm-restore"
+  load_token
+  active_target
+  require_unsealed
+  local force=()
+  [[ $restore_force -eq 1 ]] && force=(-force)
+  bao_in "$target" operator raft snapshot restore "${force[@]+"${force[@]}"}" /dev/stdin <"$snapshot_file" >/dev/null \
+    || die "restore failed; OpenBao keeps its current data"
+  if [[ $restore_force -eq 1 ]]; then
+    log "restored $snapshot_file into ${target:-$addr}; from now on it unseals with the key shares of the cluster the snapshot came from, and the root token of that cluster applies"
+  else
+    log "restored $snapshot_file into ${target:-$addr}"
+  fi
+}
+
 cmd_status() {
   if [[ -n "$addr" ]]; then
     local out
@@ -906,4 +981,6 @@ case "$command" in
   ca) cmd_ca ;;
   reload-tls) cmd_reload_tls ;;
   status) cmd_status ;;
+  snapshot) cmd_snapshot ;;
+  restore) cmd_restore ;;
 esac
