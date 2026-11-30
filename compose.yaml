@@ -111,8 +111,8 @@ services:
       start_period: 10s
 
   objectstore-init:
-    # Creates the platform buckets (idempotent). Reuses the MLflow build, which
-    # already includes boto3.
+    # Creates the platform buckets and the scoped users (idempotent). Reuses the
+    # MLflow build, which already includes boto3.
     image: kionga-mlflow
     build:
       context: mlflow
@@ -126,6 +126,10 @@ services:
       # The read-only user this job creates for the serving manager.
       SERVING_OBJECTSTORE_ACCESS_KEY: ${SERVING_OBJECTSTORE_ACCESS_KEY:?SERVING_OBJECTSTORE_ACCESS_KEY is not set; make local-up generates it, other deployments set it in .env (see .env.example)}
       SERVING_OBJECTSTORE_SECRET_KEY: ${SERVING_OBJECTSTORE_SECRET_KEY:?SERVING_OBJECTSTORE_SECRET_KEY is not set; make local-up generates it, other deployments set it in .env (see .env.example)}
+      # The gateway's blog media user: put, get and delete under media/ in
+      # kionga-blog-media, nothing else.
+      BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY: ${BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY:?BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY is not set; make local-up generates it, other deployments set it in .env (see .env.example)}
+      BLOG_MEDIA_OBJECTSTORE_SECRET_KEY: ${BLOG_MEDIA_OBJECTSTORE_SECRET_KEY:?BLOG_MEDIA_OBJECTSTORE_SECRET_KEY is not set; make local-up generates it, other deployments set it in .env (see .env.example)}
     volumes:
       - ./objectstore-init.py:/bootstrap/objectstore-init.py:ro
 
@@ -327,11 +331,13 @@ services:
       KIONGA_LOCAL_LOGIN: "true"
       KIONGA_LOCAL_USERNAME: ${KIONGA_LOCAL_USERNAME:-admin}
       KIONGA_LOCAL_PASSWORD: ${KIONGA_LOCAL_PASSWORD:-kionga-local}
-      # Engineering blog media (images) live in object storage.
+      # Engineering blog media (images) live in object storage, under a user
+      # objectstore-init creates that can only put, get and delete media/ objects
+      # in this bucket. Never the store's root keys.
       KIONGA_BLOG_MEDIA_BACKEND: s3
       KIONGA_BLOG_MEDIA_S3_ENDPOINT: http://objectstore:9000
-      KIONGA_BLOG_MEDIA_S3_ACCESS_KEY: ${OBJECTSTORE_ACCESS_KEY:-kionga-local-access}
-      KIONGA_BLOG_MEDIA_S3_SECRET_KEY: ${OBJECTSTORE_SECRET_KEY:-kionga-local-secret}
+      KIONGA_BLOG_MEDIA_S3_ACCESS_KEY: ${BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY:?BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY is not set; make local-up generates it, other deployments set it in .env (see .env.example)}
+      KIONGA_BLOG_MEDIA_S3_SECRET_KEY: ${BLOG_MEDIA_OBJECTSTORE_SECRET_KEY:?BLOG_MEDIA_OBJECTSTORE_SECRET_KEY is not set; make local-up generates it, other deployments set it in .env (see .env.example)}
       KIONGA_BLOG_MEDIA_BUCKET: kionga-blog-media
     # KIONGA_{KB,CONNECTION,FEATURE,STORAGE,PLATFORM}_SECRET_* values have no fixed
     # names, so they cannot be listed above. Git ignores this file; it may not exist.
