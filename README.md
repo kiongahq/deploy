@@ -313,6 +313,15 @@ applications (`<name>.<applications.baseDomain>`), Kionga-native functions
 pipelines (Kubernetes Jobs). Compose installs keep faasd and Prefect and hide
 applications.
 
+Function triggers on Kubernetes: HTTP, async and schedules. A function's
+schedule (`spec.schedules`) runs as a CronJob the operator owns, in UTC, one
+call per slot through the KEDA HTTP interceptor, never overlapping or retried.
+Its pods run the operator image (`KIONGA_FUNCTION_TRIGGER_IMAGE`, set by the
+chart) and the `<release>-function-schedules` NetworkPolicy lets them reach
+only DNS, the interceptor and function pods. Topic (Kafka) triggers are not
+available on Kubernetes: the gateway refuses them and the console disables
+them.
+
 1. Install the prerequisites (cert-manager, KEDA, the KEDA HTTP add-on, KServe,
    OpenBao, External Secrets Operator and Reloader), pinned in
    [`helm/prerequisites/versions.env`](helm/prerequisites/versions.env):
@@ -411,7 +420,8 @@ The **Kubernetes e2e** workflow (`.github/workflows/kubernetes-e2e.yml`, run it
 from the Actions tab) builds images from the selected component refs, installs
 the prerequisites and the chart on kind with sslip.io host names, and runs
 `scripts/e2e-runtime.py`: an application answers at its host, a deleted pod
-recovers, load scales it up, a function scales to zero and wakes, an agent and a
+recovers, load scales it up, a function scales to zero and wakes, a function
+schedule fires through a CronJob and is removed with the schedule, an agent and a
 model become Ready and the model predicts, a pipeline runs through the Jobs
 executor. The lane installs OpenBao and External Secrets Operator, bootstraps
 and seeds OpenBao, and creates every platform Secret from it; the secret steps

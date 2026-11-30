@@ -127,6 +127,11 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}
           podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: gateway}
+        {{- if .Values.functions.enabled }}
+        # Function schedules call a CPU-scaled function on its Service.
+        - podSelector:
+            matchLabels: {app.kubernetes.io/managed-by: kionga-operator, kionga.dev/component: function-schedule}
+        {{- end }}
   egress:
     - to:
         - namespaceSelector:
@@ -135,6 +140,38 @@ spec:
     {{- with $apps.extraEgress }}
 {{ toYaml . | indent 4 }}
     {{- end }}
+{{- end }}
+{{- if .Values.functions.enabled }}
+---
+# Function schedule pods (CronJobs the operator creates from a function's
+# spec.schedules) call their function where the gateway does: through the
+# KEDA HTTP interceptor, or on the function's Service when it scales on CPU.
+# They accept no traffic.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-function-schedules
+  namespace: {{ .Values.workspaceNamespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/managed-by: kionga-operator, kionga.dev/component: function-schedule}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    {{- if .Values.keda.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.keda.namespace }}}
+          podSelector:
+            matchLabels: {{ toYaml .Values.keda.interceptor.podLabels | nindent 14 }}
+      ports: [{port: {{ .Values.keda.interceptor.port }}}]
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels: {kionga.dev/component: function}
 {{- end }}
 {{- if .Values.kserve.enabled }}
 ---
