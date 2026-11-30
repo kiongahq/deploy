@@ -1,6 +1,9 @@
 # Creates the model bucket, trains a small scikit-learn classifier and registers
-# it in MLflow as e2e-iris version 1. Uses the MLflow image (scikit-learn and
-# boto3 included). Applied by scripts/kind-ci-up.sh.
+# it in MLflow as e2e-iris version 1, with a signature and an input example (the
+# gateway's model input example route serves them to the console). Uses the
+# MLflow image (scikit-learn and boto3 included). Applied by scripts/kind-ci-up.sh.
+# Without MLFLOW_S3_ENDPOINT_URL the script skips the bucket, so
+# tests/test_register_model.py runs it against a local MLflow folder.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -27,19 +30,27 @@ spec:
             - -c
             - |
               import os
-              import boto3, mlflow, mlflow.sklearn
-              from botocore.exceptions import ClientError
+              import mlflow, mlflow.sklearn
+              from mlflow.models import infer_signature
               from sklearn.datasets import load_iris
               from sklearn.linear_model import LogisticRegression
-              s3 = boto3.client("s3", endpoint_url=os.environ["MLFLOW_S3_ENDPOINT_URL"])
-              try:
-                  s3.create_bucket(Bucket="kionga-models")
-              except ClientError as error:
-                  if error.response["Error"]["Code"] not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
-                      raise
+              if os.environ.get("MLFLOW_S3_ENDPOINT_URL"):
+                  import boto3
+                  from botocore.exceptions import ClientError
+                  s3 = boto3.client("s3", endpoint_url=os.environ["MLFLOW_S3_ENDPOINT_URL"])
+                  try:
+                      s3.create_bucket(Bucket="kionga-models")
+                  except ClientError as error:
+                      if error.response["Error"]["Code"] not in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                          raise
               X, y = load_iris(return_X_y=True)
               model = LogisticRegression(max_iter=500).fit(X, y)
+              # One iris row per class (public measurements, no personal data)
+              # as the input example; scripts/e2e-runtime.py IRIS_INPUT_EXAMPLE
+              # expects exactly these rows from the gateway's sample route.
+              signature = infer_signature(X, model.predict(X))
               with mlflow.start_run():
                   info = mlflow.sklearn.log_model(model, name="model", registered_model_name="e2e-iris",
-                                                  serialization_format="pickle")
+                                                  serialization_format="pickle", signature=signature,
+                                                  input_example=X[[0, 50, 100]])
               print("registered", info.model_uri, "accuracy", model.score(X, y))

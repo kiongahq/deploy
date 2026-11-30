@@ -209,3 +209,65 @@ def test_summary_table_escapes_pipes_and_newlines(tmp_path, capsys):
     report.write_text(json.dumps(results))
     assert e2e.main(["--summarize", str(report)]) == 0
     assert "| model | failed |" in capsys.readouterr().out
+
+
+SAVED = {"model_id": "m-1", "name": "e2e-iris", "version": "1", "source": "input_example",
+         "payload": {"inputs": e2e.IRIS_INPUT_EXAMPLE}}
+
+
+@pytest.mark.parametrize("code,body,reason", [
+    (200, dict(SAVED, source="signature", payload={"inputs": [[0.0, 0.0, 0.0, 0.0]]}), "source is 'signature'"),
+    (200, dict(SAVED, payload={"inputs": [[1.0, 2.0, 3.0, 4.0]]}), "is not the logged input example"),
+    (200, dict(SAVED, payload={"dataframe_split": {"columns": ["a"], "data": [[1]]}}), "is not the logged input example"),
+    (404, {"error": "input_example_unavailable"}, "returned 404"),
+    (409, {"error": "not_configured"}, "returned 409"),
+    (200, ["not", "an", "object"], "returned 200"),
+])
+def test_input_example_problem_names_why_the_sample_is_not_the_model_s_own(code, body, reason):
+    assert reason in e2e.input_example_problem(code, body, e2e.IRIS_INPUT_EXAMPLE)
+
+
+def test_input_example_problem_accepts_the_saved_example():
+    assert e2e.input_example_problem(200, SAVED, e2e.IRIS_INPUT_EXAMPLE) == ""
+    # One sample row per class, in the order the e2e model predicts them.
+    assert len(e2e.IRIS_INPUT_EXAMPLE) == len(e2e.IRIS_INPUT_EXAMPLE_CLASSES) == 3
+
+
+def model_runner():
+    settings = e2e.Settings(context="c", namespace="kionga-workloads", base_domain="d", gateway_url="https://g", ca_file=None,
+                            agent_image="a", local_user="admin", local_password="p", model_name="e2e-iris", model_version="1")
+    return e2e.Runner(settings, kube=None, http_client=None)
+
+
+def test_model_input_example_registers_the_version_and_reads_its_sample():
+    calls = []
+
+    def call(method, path, payload=None):
+        calls.append((method, path, payload))
+        if path == "/api/v1/projects":
+            return 201, {"id": "prj-1"}
+        if path == "/api/v1/models":
+            return 201, {"id": "mdl-1"}
+        return 200, SAVED
+    assert model_runner().model_input_example(call) == e2e.IRIS_INPUT_EXAMPLE
+    assert [c[:2] for c in calls] == [("POST", "/api/v1/projects"), ("POST", "/api/v1/models"),
+                                     ("GET", "/api/v1/models/mdl-1/input-example")]
+    assert calls[1][2] == {"project_id": "prj-1", "name": "e2e-iris", "version": "1", "artifact_uri": "models:/e2e-iris/1"}
+
+
+def test_model_input_example_fails_on_a_signature_skeleton():
+    def call(method, path, payload=None):
+        if path == "/api/v1/projects":
+            return 201, {"id": "prj-1"}
+        if path == "/api/v1/models":
+            return 201, {"id": "mdl-1"}
+        return 200, dict(SAVED, source="signature")
+    with pytest.raises(e2e.StepFailed, match="not the saved input example"):
+        model_runner().model_input_example(call)
+
+
+def test_model_input_example_fails_when_registration_is_refused():
+    def call(method, path, payload=None):
+        return (201, {"id": "prj-1"}) if path == "/api/v1/projects" else (403, {"error": "access_denied"})
+    with pytest.raises(e2e.StepFailed, match="POST /api/v1/models returned 403"):
+        model_runner().model_input_example(call)
