@@ -3,7 +3,7 @@ name: Kubernetes e2e
 # Live-cluster lane: builds Kionga from the selected component refs, installs
 # the prerequisites and the chart on kind the way a customer would, then runs
 # scripts/e2e-runtime.py (application, pod recovery, scale-up, function scale to
-# zero and wake, agent, model prediction, pipeline through the Jobs executor),
+# zero and wake, a function schedule that fires, agent, model prediction, pipeline through the Jobs executor),
 # then the OpenBao secret steps (every platform Secret from OpenBao through
 # External Secrets, a rotated value rolls the gateway, a workload secret, the
 # credential key moved to OpenBao transit, the credentialRewrap Job, and an
@@ -34,7 +34,7 @@ on:
         default: main
       steps:
         description: Comma-separated e2e steps (default all)
-        default: application,recovery,scale-up,function,agent,model,pipeline
+        default: application,recovery,scale-up,function,function-schedule,agent,model,pipeline
       secret_steps:
         description: Comma-separated OpenBao secret steps (empty skips them)
         default: secrets,secret-rotation,workload-secret,transit,rewrap,openbao-snapshot
@@ -103,7 +103,7 @@ jobs:
         run: bash scripts/kind-ci-up.sh
       - name: Run the e2e steps
         env:
-          STEPS: ${{ inputs.steps || 'application,recovery,scale-up,function,agent,model,pipeline' }}
+          STEPS: ${{ inputs.steps || 'application,recovery,scale-up,function,function-schedule,agent,model,pipeline' }}
         run: |
           set -a; source "$OUT/images.env"; set +a
           python3 scripts/e2e-runtime.py --context kind-kionga-e2e --namespace kionga-workloads \

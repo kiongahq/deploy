@@ -29,6 +29,10 @@ configuration (credentialRewrap) share these. Each takes
 - {name: LANGFLOW_IMAGE, value: {{ $root.Values.images.langflow | quote }}}
 - {name: LANGFLOW_SIDECAR_IMAGE, value: {{ index $root.Values.images "langflow-sidecar" | quote }}}
 - {name: KIONGA_LANGFLOW_AGENT_IMAGE, value: {{ index $root.Values.images "langflow-agent-runtime" | quote }}}
+{{- if eq $name "operator" }}
+# Function schedule CronJobs run the operator image's invoke-function command.
+- {name: KIONGA_FUNCTION_TRIGGER_IMAGE, value: {{ $root.Values.images.operator | quote }}}
+{{- end }}
 {{- if eq $name "gateway" }}
 - {name: KIONGA_NATIVE_AGENT_IMAGE, value: {{ index $root.Values.images "agent-runtime" | quote }}}
 {{- if $root.Values.agentDesigner.enabled }}
