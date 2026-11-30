@@ -71,7 +71,7 @@ apply_namespace() {
 # through KServe's validating webhook and creates nothing; retry until it is
 # admitted (up to 5 minutes).
 wait_for_kserve_webhook() {
-  echo "+ wait for the KServe webhook (server-side dry run of a ClusterServingRuntime)"
+  echo "+ $(printf '%s ' kubectl "${kube[@]+"${kube[@]}"}")apply --dry-run=server -f - (ClusterServingRuntime probe, retried until the KServe webhook answers)"
   [[ $dry_run -eq 0 ]] || return 0
   local probe out attempt
   probe='apiVersion: serving.kserve.io/v1alpha1

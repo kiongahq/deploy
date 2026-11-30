@@ -163,10 +163,12 @@ def test_kserve_runtime_configs_wait_for_the_webhook():
     # connections, so the runtime configs failed (deploy e2e run 46492647567).
     order = commands()
     resources = next(i for i, c in enumerate(order) if c.startswith("helm upgrade --install kserve-resources"))
-    wait = next(i for i, c in enumerate(order) if c.startswith("wait for the KServe webhook"))
+    wait = next(i for i, c in enumerate(order) if c.startswith("kubectl apply --dry-run=server -f - (ClusterServingRuntime probe"))
     runtimes = next(i for i, c in enumerate(order) if c.startswith("helm upgrade --install kserve-runtime-configs"))
     assert resources < wait < runtimes
-    assert not any(c.startswith("wait for the KServe webhook") for c in commands("--skip", "kserve"))
+    assert not any("ClusterServingRuntime probe" in c for c in commands("--skip", "kserve"))
+    assert any(c.startswith("kubectl --context kind-x apply --dry-run=server -f - (ClusterServingRuntime probe")
+               for c in commands("--kube-context", "kind-x"))
 
 
 def stubbed_install(tmp_path, refusals):
@@ -205,8 +207,14 @@ def test_install_retries_until_the_kserve_webhook_answers(tmp_path):
     runtimes = next(i for i, c in enumerate(calls) if "kserve-runtime-configs" in c)
     assert len(probes) == 4 and probes[-1] < runtimes
     assert all("--context kind-x" in calls[i] for i in probes)
+    assert all("apply --dry-run=server -f -" in calls[i] for i in probes)
     probe = yaml.safe_load((tmp_path / "probe.yaml").read_text())
+    # The fields KServe v1alpha1 requires, so a ready webhook admits the probe.
+    assert probe["apiVersion"] == "serving.kserve.io/v1alpha1"
     assert probe["kind"] == "ClusterServingRuntime"
+    assert probe["spec"]["supportedModelFormats"][0]["name"]
+    container = probe["spec"]["containers"][0]
+    assert container["name"] == "kserve-container" and container["image"]
 
 
 def test_install_stops_when_the_kserve_webhook_never_answers(tmp_path):
