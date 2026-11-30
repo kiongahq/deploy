@@ -18,7 +18,9 @@ import yaml
 from test_sso import ROOT
 
 NAMES = ("POSTGRES_PASSWORD", "JUPYTER_TOKEN", "IDE_PASSWORD", "KIONGA_WORKSPACE_JOB_TOKEN", "KIONGA_SANDBOX_TOKEN", "TRACE_PROXY_PROJECT_KEY",
-         "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY")
+         "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY",
+         "BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY", "BLOG_MEDIA_OBJECTSTORE_SECRET_KEY")
+BLOG_MEDIA = ("BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY", "BLOG_MEDIA_OBJECTSTORE_SECRET_KEY")
 STRONG = "".join(["abcdef0123456789"] * 3)
 
 
@@ -79,6 +81,21 @@ def test_only_a_missing_token_is_regenerated(checkout):
     assert second["JUPYTER_TOKEN"] == first["JUPYTER_TOKEN"]
     assert second["KIONGA_WORKSPACE_JOB_TOKEN"] == first["KIONGA_WORKSPACE_JOB_TOKEN"]
     assert second["IDE_PASSWORD"] != first["IDE_PASSWORD"]
+
+
+def test_an_install_from_before_the_blog_media_user_gets_one_and_keeps_the_rest(checkout):
+    # The state an existing checkout has: every value but the blog media user.
+    assert run_ensure(checkout).returncode == 0
+    first = stored(checkout)
+    path = checkout / ".local-state" / "secrets.env"
+    path.write_text("".join(f"{k}={v}\n" for k, v in first.items() if k not in BLOG_MEDIA))
+    assert run_ensure(checkout).returncode == 0
+    second = stored(checkout)
+    assert {k: v for k, v in second.items() if k not in BLOG_MEDIA} == {k: v for k, v in first.items() if k not in BLOG_MEDIA}
+    assert all(re.fullmatch(r"[0-9a-f]{48}", second[name]) for name in BLOG_MEDIA)
+    assert second["BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY"] != second["SERVING_OBJECTSTORE_ACCESS_KEY"]
+    assert run_ensure(checkout).returncode == 0
+    assert stored(checkout) == second, "the generated user survives restarts"
 
 
 def test_dotenv_value_wins_over_stored(checkout):
@@ -184,6 +201,9 @@ def test_compose_through_the_wrapper_renders_generated_values(checkout):
     assert reader["AWS_SECRET_ACCESS_KEY"] == values["SERVING_OBJECTSTORE_SECRET_KEY"]
     init = services["objectstore-init"]["environment"]
     assert init["SERVING_OBJECTSTORE_SECRET_KEY"] == values["SERVING_OBJECTSTORE_SECRET_KEY"]
+    gateway = services["gateway"]["environment"]
+    for name, gateway_name in zip(BLOG_MEDIA, ("KIONGA_BLOG_MEDIA_S3_ACCESS_KEY", "KIONGA_BLOG_MEDIA_S3_SECRET_KEY")):
+        assert init[name] == gateway[gateway_name] == values[name]
 
 
 def test_state_directory_is_ignored_by_git():
