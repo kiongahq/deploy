@@ -106,6 +106,13 @@ def test_application_and_function_schemas_follow_the_design(plural):
     user = fields["runAsUser"]
     assert (user["type"], user["minimum"], user["maximum"]) == ("integer", 1, 2147483647), "a numeric user, never root"
     assert "runAsUser" not in spec.get("required", []), "the image's own user stays the default"
+    if plural == "kiongafunctions":
+        schedules = fields["schedules"]
+        assert schedules["maxItems"] == 10, "<function>-cron-<index> must fit the CronJob name limit"
+        cron = schedules["items"]["properties"]["cron"]
+        assert cron["pattern"] == r"^\S+(\s+\S+){4}$" and schedules["items"]["required"] == ["cron"]
+    else:
+        assert "schedules" not in fields, "only functions have schedules"
 
 
 def test_model_deployment_schema_and_agent_scaling():
@@ -244,14 +251,14 @@ def test_operator_rbac_covers_the_new_workloads_and_stays_namespaced(tmp_path):
                             ("apps", "deployments"), ("", "services"), ("networking.k8s.io", "ingresses"),
                             ("policy", "poddisruptionbudgets"), ("", "serviceaccounts"), ("keda.sh", "scaledobjects"),
                             ("http.keda.sh", "httpscaledobjects"), ("http.keda.sh", "interceptorroutes"),
-                            ("serving.kserve.io", "inferenceservices"), ("batch", "jobs")]:
+                            ("serving.kserve.io", "inferenceservices"), ("batch", "jobs"), ("batch", "cronjobs")]:
         assert (group, resource, "create") in operator and (group, resource, "delete") in operator, resource
     assert ("", "secrets", "get") in operator
     assert ("", "pods/exec", "create") not in operator
     # The namespaced cache also lists watched kinds in the control namespace.
     leader = grants(find(docs, "Role", "kionga-leader"))
     # The live lane found the operator crash-looping on a Job watch it could not list.
-    for resource in ("kiongaapplications", "kiongafunctions", "kiongamodeldeployments", "ingresses", "scaledobjects", "httpscaledobjects", "jobs"):
+    for resource in ("kiongaapplications", "kiongafunctions", "kiongamodeldeployments", "ingresses", "scaledobjects", "httpscaledobjects", "jobs", "cronjobs"):
         assert any(r == resource and v == "list" for _, r, v in leader), resource
     assert not any(d["kind"] in ("ClusterRole", "ClusterRoleBinding") for d in docs)
 
@@ -310,7 +317,10 @@ def test_application_pods_accept_only_ingress_controller_interceptor_and_gateway
     assert peers[1]["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "keda"}
     assert peers[1]["podSelector"]["matchLabels"] == {"app.kubernetes.io/component": "interceptor", "app.kubernetes.io/name": "http-add-on"}
     assert peers[2]["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "gateway"
-    assert len(peers) == 3, "nothing else may reach application pods"
+    # Function schedule pods in the same namespace call CPU-scaled functions on their Service.
+    assert peers[3] == {"podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "kionga-operator",
+                                                        "kionga.dev/component": "function-schedule"}}}
+    assert len(peers) == 4, "nothing else may reach application pods"
     assert policy["egress"][0]["ports"][0] == {"port": 53, "protocol": "UDP"}
     assert policy["egress"][1] == {"to": [{"ipBlock": {"cidr": "203.0.113.0/24"}}]}
     control = find(docs, "NetworkPolicy", "kionga-control")["spec"]
@@ -331,6 +341,36 @@ def test_model_servers_are_fenced_and_reach_only_the_object_store(tmp_path):
     assert agents["policyTypes"] == ["Egress"]
     assert agents["egress"] == [{"to": [{"podSelector": {"matchExpressions": [
         {"key": "serving.kserve.io/inferenceservice", "operator": "Exists"}]}}]}]
+
+
+def test_function_schedule_pods_reach_only_dns_the_interceptor_and_functions(tmp_path):
+    docs = render_chart(tmp_path, **ON)
+    policy = find(docs, "NetworkPolicy", "kionga-function-schedules", "kionga-workloads")["spec"]
+    assert policy["podSelector"] == {"matchLabels": {"app.kubernetes.io/managed-by": "kionga-operator",
+                                                     "kionga.dev/component": "function-schedule"}}
+    assert policy["policyTypes"] == ["Ingress", "Egress"] and "ingress" not in policy, "schedule pods accept nothing"
+    dns, interceptor, functions = policy["egress"]
+    assert dns["to"][0]["namespaceSelector"]["matchLabels"] == {"kubernetes.io/metadata.name": "kube-system"}
+    assert interceptor == {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "keda"}},
+                                   "podSelector": {"matchLabels": {"app.kubernetes.io/component": "interceptor",
+                                                                   "app.kubernetes.io/name": "http-add-on"}}}],
+                           "ports": [{"port": 8080}]}
+    assert functions == {"to": [{"podSelector": {"matchLabels": {"kionga.dev/component": "function"}}}]}
+
+
+def test_function_schedules_need_functions_enabled(tmp_path):
+    docs = render_chart(tmp_path, **dict(ON, functions={"enabled": False}))
+    assert not [d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "kionga-function-schedules"]
+    peers = find(docs, "NetworkPolicy", "kionga-applications", "kionga-workloads")["spec"]["ingress"][0]["from"]
+    assert len(peers) == 3, "no schedule pods without functions"
+
+
+def test_operator_runs_function_schedules_with_its_own_image(tmp_path):
+    docs = render_chart(tmp_path, **ON)
+    operator = find(docs, "Deployment", "kionga-operator")["spec"]["template"]["spec"]["containers"][0]
+    assert env(docs, "operator")["KIONGA_FUNCTION_TRIGGER_IMAGE"] == operator["image"]
+    assert "@sha256:" in operator["image"], "the CronJob pods run the same immutable image"
+    assert "KIONGA_FUNCTION_TRIGGER_IMAGE" not in env(docs, "gateway")
 
 
 def test_network_policies_follow_the_global_switch(tmp_path):

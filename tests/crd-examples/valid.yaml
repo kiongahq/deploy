@@ -21,6 +21,10 @@ metadata: {name: resize, namespace: default}
 spec:
   image: ghcr.io/example/resize:1
   visibility: internal
+  # Invoked every night at 03:00 and every 15 minutes, in UTC.
+  schedules:
+    - cron: "0 3 * * *"
+    - cron: "*/15 * * * *"
 ---
 # An image that runs as root needs a numeric non-root user.
 apiVersion: kionga.dev/v1alpha1
