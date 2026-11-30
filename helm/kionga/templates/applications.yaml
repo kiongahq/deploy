@@ -127,11 +127,6 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: {{ .Release.Namespace }}}
           podSelector:
             matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: gateway}
-        {{- if .Values.functions.enabled }}
-        # Function schedules call a CPU-scaled function on its Service.
-        - podSelector:
-            matchLabels: {app.kubernetes.io/managed-by: kionga-operator, kionga.dev/component: function-schedule}
-        {{- end }}
   egress:
     - to:
         - namespaceSelector:
@@ -172,6 +167,22 @@ spec:
     - to:
         - podSelector:
             matchLabels: {kionga.dev/component: function}
+---
+# Function pods (never application pods) accept schedule pods, which call a
+# CPU-scaled function on its Service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-functions-from-schedules
+  namespace: {{ .Values.workspaceNamespace }}
+spec:
+  podSelector:
+    matchLabels: {kionga.dev/component: function}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/managed-by: kionga-operator, kionga.dev/component: function-schedule}
 {{- end }}
 {{- if .Values.kserve.enabled }}
 ---
