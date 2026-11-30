@@ -477,3 +477,13 @@ def test_workflow_runs_the_credential_steps_with_the_install_values():
     assert '-f "$ROOT/kind/ci/values.yaml" -f "$OUT/images.yaml" --set-file "secretStore.openbao.caBundle=$OUT/openbao-ca.crt"' in "\n".join(helm_install)
     upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact"))
     assert ".snap" not in upload["with"]["path"] and "openbao-init.json" not in upload["with"]["path"]
+
+
+def test_apply_uses_the_manifest_namespace(monkeypatch):
+    seen = []
+    kube = e2e.Kube("c", "kionga-workloads")
+    monkeypatch.setattr(kube, "run", lambda *args, input_text=None, namespace=None: seen.append(namespace))
+    for manifest in e2e.fake_hub_manifests("kionga-data", "img", "x"):
+        kube.apply(manifest)
+    kube.apply({"metadata": {"name": "x"}})
+    assert seen == ["kionga-data"] * 4 + [None]

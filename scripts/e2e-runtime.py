@@ -512,7 +512,8 @@ class Kube:
         return json.loads(self.run("get", kind, "-o", "json", namespace=namespace)).get("items", [])
 
     def apply(self, manifest: dict) -> None:
-        self.run("apply", "-f", "-", input_text=json.dumps(manifest))
+        namespace = (manifest.get("metadata") or {}).get("namespace")
+        self.run("apply", "-f", "-", input_text=json.dumps(manifest), namespace=namespace)
 
     @contextmanager
     def port_forward(self, target: str, port: int, namespace: Optional[str] = None) -> Iterator[int]:
