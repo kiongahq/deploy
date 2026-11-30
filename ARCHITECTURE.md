@@ -33,7 +33,9 @@ and log exporter profiles.
 - `mlflow/Dockerfile`: the MLflow server image, which doubles as the model server
   image (`kionga-mlflow`). `postgres/init.sql` and `objectstore-init.py` bootstrap
   databases and buckets. `objectstore-init.py` also creates the read-only user the
-  serving manager downloads artifacts with, and fails if that user can write.
+  serving manager downloads artifacts with, and fails if that user can write, and
+  the gateway's blog media user (put, get and delete under `media/` in
+  `kionga-blog-media`), and fails if that user can reach anything else.
 - `.env.example`: every setting operators put in `.env`.
 
 ### `vm/`

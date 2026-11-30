@@ -58,6 +58,14 @@ make local-start              # cached images only: no downloads or builds
   `SERVING_OBJECTSTORE_SECRET_KEY`. `objectstore-init` creates that user with read-only
   access to `kionga-models` and `kionga-artifacts`, and the serving manager downloads
   artifacts with it instead of the store's root user.
+- **Blog media user:** the file also holds `BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY` and
+  `BLOG_MEDIA_OBJECTSTORE_SECRET_KEY`. `objectstore-init` creates that user with put,
+  get and delete on `media/` in `kionga-blog-media` and nothing else, and proves it
+  on every start. The gateway keeps blog images with it; it never holds the store's
+  root keys. A checkout from before this user existed gets one on its next
+  `make local-up`, and a `.env` used with `public-up.sh` gets both added once. Other
+  deployments set both in `.env` (`.env.example` has the command); the access key
+  must differ from the root user's and the reader's.
 - **Disk:** builds count the host's free space plus space the Podman machine
   already holds but does not use. If that is short, it removes dangling
   (untagged, unused) images; tagged images, containers and volumes are never
