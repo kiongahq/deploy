@@ -32,8 +32,9 @@ rules:
     resources: [pods/log]
     verbs: [get]
   # Source builds run as Jobs; the operator watches them to roll the Deployment.
+  # Function schedules are CronJobs the function owns.
   - apiGroups: [batch]
-    resources: [jobs]
+    resources: [jobs, cronjobs]
     verbs: [get, list, watch, create, update, patch, delete]
   # Request-based scaling and scale to zero (KEDA core and HTTP add-on).
   - apiGroups: [keda.sh]
@@ -149,7 +150,7 @@ rules:
     resources: [kiongaagents, kiongaworkspaces, kiongamodelpromotions, kiongatools, kiongaconnections, deployments, horizontalpodautoscalers, services, persistentvolumeclaims, secrets, configmaps]
     verbs: [get, list, watch]
   - apiGroups: [kionga.dev, networking.k8s.io, policy, "", keda.sh, http.keda.sh, batch]
-    resources: [kiongaapplications, kiongafunctions, kiongamodeldeployments, ingresses, poddisruptionbudgets, serviceaccounts, pods, scaledobjects, httpscaledobjects, interceptorroutes, jobs]
+    resources: [kiongaapplications, kiongafunctions, kiongamodeldeployments, ingresses, poddisruptionbudgets, serviceaccounts, pods, scaledobjects, httpscaledobjects, interceptorroutes, jobs, cronjobs]
     verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

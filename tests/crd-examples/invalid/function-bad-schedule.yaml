@@ -1,0 +1,8 @@
+# A schedule must be a five-field cron expression.
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaFunction
+metadata: {name: bad-schedule, namespace: default}
+spec:
+  image: ghcr.io/example/resize:1
+  schedules:
+    - cron: "@hourly"

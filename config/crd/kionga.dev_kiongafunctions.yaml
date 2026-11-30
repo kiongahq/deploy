@@ -51,7 +51,8 @@ spec:
           metadata:
             type: object
           spec:
-            description: WorkloadSpec is the shared shape of applications and functions.
+            description: FunctionSpec is a workload plus the triggers that invoke
+              it.
             properties:
               env:
                 items:
@@ -202,6 +203,28 @@ spec:
                     minimum: 0
                     type: integer
                 type: object
+              schedules:
+                description: |-
+                  Schedules invoke the function with an empty POST on each cron slot, in
+                  UTC. Each becomes a CronJob that the function owns. A slot is skipped
+                  while the previous invocation of the same schedule still runs, and a
+                  failed invocation is not retried.
+                items:
+                  description: FunctionSchedule invokes the function on a cron schedule.
+                  properties:
+                    cron:
+                      description: |-
+                        Cron is a five-field cron expression (minute hour day month weekday),
+                        evaluated in UTC.
+                      maxLength: 256
+                      minLength: 9
+                      pattern: ^\S+(\s+\S+){4}$
+                      type: string
+                  required:
+                  - cron
+                  type: object
+                maxItems: 10
+                type: array
               secretRefs:
                 items:
                   description: |-

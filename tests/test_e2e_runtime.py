@@ -143,12 +143,16 @@ def test_manifests_are_valid_against_the_crd_schemas():
         for doc in yaml.safe_load_all(path.read_text()):
             if doc:
                 crds[doc["spec"]["names"]["kind"]] = doc["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
-    for manifest in (e2e.application_manifest(settings), e2e.load_app_manifest(settings), e2e.function_manifest(settings)):
+    for manifest in (e2e.application_manifest(settings), e2e.load_app_manifest(settings), e2e.function_manifest(settings),
+                     e2e.scheduled_function_manifest(settings)):
         schema = crds[manifest["kind"]]
         assert set(manifest["spec"]) <= set(schema["properties"]), manifest["kind"]
         assert manifest["spec"]["scaling"]["metric"] in schema["properties"]["scaling"]["properties"]["metric"]["enum"]
     assert e2e.function_manifest(settings)["spec"]["replicas"]["min"] == 0
-    assert "@sha256:" in e2e.WEB_IMAGE and "@sha256:" in e2e.BUSYBOX and "@sha256:" in e2e.LOAD_IMAGE
+    assert "@sha256:" in e2e.WEB_IMAGE and "@sha256:" in e2e.BUSYBOX and "@sha256:" in e2e.LOAD_IMAGE and "@sha256:" in e2e.HTTP_ECHO
+    scheduled = e2e.scheduled_function_manifest(settings)["spec"]
+    assert scheduled["schedules"] == [{"cron": "* * * * *"}] and scheduled["replicas"]["min"] == 0
+    assert len(e2e.schedule_cronjob_name(settings.scheduled_function)) <= 52
 
 
 class FakeRunner:
@@ -171,7 +175,7 @@ def test_run_steps_continues_after_a_failure_and_skips_dependents():
     results = e2e.run_steps(runner, e2e.STEPS)
     status = {r["step"]: r["status"] for r in results}
     assert status == {"application": "failed", "recovery": "skipped", "scale-up": "passed", "function": "passed",
-                      "agent": "passed", "model": "failed", "pipeline": "passed"}
+                      "function-schedule": "passed", "agent": "passed", "model": "failed", "pipeline": "passed"}
     assert "recovery" not in runner.ran
     assert json.dumps(results)
 
@@ -374,3 +378,16 @@ def test_little_law_keeps_the_in_flight_count_far_above_the_scaling_threshold():
     spec = e2e.load_app_manifest(e2e.Settings(context="c", namespace="n", base_domain="d", gateway_url="g", ca_file=None, agent_image="a",
                                               local_user="u", local_password="p", model_name="m", model_version="1"))["spec"]
     assert in_flight >= 5 * spec["scaling"]["target"] * 1.1 * spec["replicas"]["max"]
+
+
+def test_finished_jobs_reads_only_the_cronjobs_own_jobs():
+    def job(name, owner, created, **status):
+        return {"metadata": {"name": name, "creationTimestamp": created,
+                             "ownerReferences": [{"kind": "CronJob", "name": owner}]}, "status": status}
+    jobs = [job("fn-cron-0-2", "fn-cron-0", "2026-11-30T10:02:00Z", succeeded=1),
+            job("fn-cron-0-1", "fn-cron-0", "2026-11-30T10:01:00Z", failed=1),
+            job("fn-cron-0-3", "fn-cron-0", "2026-11-30T10:03:00Z", active=1),
+            job("fn-cron-0-4", "fn-cron-0", "2026-11-30T10:04:00Z", conditions=[{"type": "Failed", "status": "True"}]),
+            job("other-1", "other-cron-0", "2026-11-30T10:00:00Z", succeeded=1)]
+    assert e2e.finished_jobs(jobs, "fn-cron-0") == (["fn-cron-0-2"], ["fn-cron-0-1", "fn-cron-0-4"])
+    assert e2e.finished_jobs([], "fn-cron-0") == ([], [])
