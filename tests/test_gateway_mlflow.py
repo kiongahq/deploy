@@ -54,10 +54,12 @@ def test_compose_gateway_gets_no_model_bucket_access(services):
     environment = services["gateway"]["environment"]
     assert not set(OBJECT_STORE_NAMES) & set(environment)
     # The one object store setting the Compose gateway has is the engineering
-    # blog's media bucket, under its own names. Nothing else may carry the
-    # store's keys, and that bucket is not where models live.
-    keyed = {name for name, value in environment.items() if "OBJECTSTORE_" in str(value)}
-    assert keyed == {"KIONGA_BLOG_MEDIA_S3_ACCESS_KEY", "KIONGA_BLOG_MEDIA_S3_SECRET_KEY"}
+    # blog's media bucket, under its own names and its own scoped user
+    # (tests/test_blog_media_user.py). Nothing carries the store's root keys,
+    # and that bucket is not where models live.
+    keyed = {name: str(value) for name, value in environment.items() if "OBJECTSTORE_" in str(value)}
+    assert set(keyed) == {"KIONGA_BLOG_MEDIA_S3_ACCESS_KEY", "KIONGA_BLOG_MEDIA_S3_SECRET_KEY"}
+    assert all(value.startswith("${BLOG_MEDIA_OBJECTSTORE_") for value in keyed.values())
     assert environment["KIONGA_BLOG_MEDIA_BUCKET"] == "kionga-blog-media"
     assert "MLFLOW_TRACKING_URI" not in environment, "the gateway is not an MLflow client library user"
 

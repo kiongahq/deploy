@@ -21,6 +21,20 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 set -a; source .env; set +a
+# A .env from before the gateway had its own blog media user: generate the user's
+# keys once and keep them in .env, so the upgrade needs no manual step.
+# objectstore-init then creates the user. The values are never printed.
+if [[ -z "${BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY:-}" && -z "${BLOG_MEDIA_OBJECTSTORE_SECRET_KEY:-}" ]]; then
+  BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+  BLOG_MEDIA_OBJECTSTORE_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+  export BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY BLOG_MEDIA_OBJECTSTORE_SECRET_KEY
+  printf '\n# Blog media user of the gateway (added by public-up.sh; objectstore-init creates it).\nBLOG_MEDIA_OBJECTSTORE_ACCESS_KEY=%s\nBLOG_MEDIA_OBJECTSTORE_SECRET_KEY=%s\n' \
+    "$BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY" "$BLOG_MEDIA_OBJECTSTORE_SECRET_KEY" >>.env
+  echo "==> added BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY and BLOG_MEDIA_OBJECTSTORE_SECRET_KEY to .env: the gateway's own blog media user"
+elif [[ -z "${BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY:-}" || -z "${BLOG_MEDIA_OBJECTSTORE_SECRET_KEY:-}" ]]; then
+  echo "error: set both BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY and BLOG_MEDIA_OBJECTSTORE_SECRET_KEY in .env, or neither to generate them" >&2
+  exit 1
+fi
 # Where secrets come from: openbao (what .env.example sets for new installs)
 # takes the secrets listed by `python3 scripts/openbao_agent.py names` from the
 # bundled OpenBao and refuses them in .env; env, or no KIONGA_SECRETS at all (a

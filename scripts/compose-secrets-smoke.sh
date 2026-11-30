@@ -10,6 +10,9 @@
 #   3. The gateway starts from Agent-rendered files: its variables are empty, the
 #      *_FILE variables name the files, and it accepts the break-glass password
 #      that only the rendered file holds.
+#   3a. The gateway's blog media keys are the generated scoped user's, not the
+#      object store's root keys, and against the real store they can put, get
+#      and delete under media/ in kionga-blog-media and nothing else.
 #   4. A value rotated in KV is re-rendered within the render interval, and the
 #      recreated gateway takes the new value and refuses the old one.
 #   5. `openbao-bootstrap.sh snapshot` streams a snapshot larger than the
@@ -203,6 +206,57 @@ password="$WORK/password"
 ( umask 077; compose exec -T openbao-agent cat /run/kionga/secrets/gateway/KIONGA_LOCAL_PASSWORD >"$password" )
 [[ "$(login "$password")" == ok ]] || smoke_fail "the gateway refused the password the Agent rendered"
 echo "the gateway accepted the break-glass password from OpenBao"
+
+step "The gateway's blog media keys reach only media/ in kionga-blog-media"
+# objectstore-init created the user and proved its reach before the gateway
+# started. Here the keys the running gateway actually holds are checked against
+# the real store: they are the generated user's, not the root user's, and they
+# can put, get and delete media/ objects in the blog bucket and nothing else. The
+# keys travel in the environment of the engine command, never as an argument.
+blog_keys="$("${ENGINE[@]}" inspect -f '{{json .Config.Env}}' "$container" | python3 -c '
+import json, sys
+env = dict(item.split("=", 1) for item in json.load(sys.stdin))
+print(env["KIONGA_BLOG_MEDIA_S3_ACCESS_KEY"]); print(env["KIONGA_BLOG_MEDIA_S3_SECRET_KEY"])')" ||
+  smoke_fail "could not read the gateway's blog media keys"
+{ IFS= read -r blog_id; IFS= read -r blog_secret; } <<<"$blog_keys"
+unset blog_keys
+[[ "$blog_id" == "$(secret_from_file BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY "$SECRET_STATE")" &&
+   "$blog_secret" == "$(secret_from_file BLOG_MEDIA_OBJECTSTORE_SECRET_KEY "$SECRET_STATE")" ]] ||
+  smoke_fail "the gateway's blog media keys are not the generated blog media user"
+[[ "$blog_id" != "${OBJECTSTORE_ACCESS_KEY:-kionga-local-access}" ]] || smoke_fail "the gateway holds the object store's root access key"
+AWS_ACCESS_KEY_ID="$blog_id" AWS_SECRET_ACCESS_KEY="$blog_secret" \
+  compose run --rm --no-deps -T -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY --entrypoint python objectstore-init - <<'PY' ||
+import secrets
+
+import boto3
+from botocore.exceptions import ClientError
+
+s3 = boto3.client("s3", endpoint_url="http://objectstore:9000", region_name="us-east-1")
+# A new name each run, shaped like the gateway's keys: never an object the smoke did not write.
+key = f"media/med-smoke{secrets.token_hex(8)}/480"
+probe = f"smoke-{secrets.token_hex(8)}"
+s3.put_object(Bucket="kionga-blog-media", Key=key, Body=b"smoke", ContentType="image/webp")
+assert s3.get_object(Bucket="kionga-blog-media", Key=key)["Body"].read() == b"smoke"
+s3.delete_object(Bucket="kionga-blog-media", Key=key)
+print("the gateway's keys put, read and deleted", key)
+refused = {
+    "write kionga-models": lambda: s3.put_object(Bucket="kionga-models", Key=key, Body=b""),
+    "list kionga-models": lambda: s3.list_objects_v2(Bucket="kionga-models", MaxKeys=1),
+    "write kionga-artifacts": lambda: s3.put_object(Bucket="kionga-artifacts", Key=probe, Body=b""),
+    "write outside media/": lambda: s3.put_object(Bucket="kionga-blog-media", Key=probe, Body=b""),
+    "list kionga-blog-media": lambda: s3.list_objects_v2(Bucket="kionga-blog-media", MaxKeys=1),
+}
+for name, call in refused.items():
+    try:
+        call()
+    except ClientError as error:
+        assert error.response["Error"]["Code"] == "AccessDenied", (name, error.response["Error"]["Code"])
+        print("refused:", name)
+    else:
+        raise SystemExit(f"the gateway's blog media keys can {name}")
+PY
+  smoke_fail "the gateway's blog media keys reach more or less than media/ in kionga-blog-media"
+unset blog_id blog_secret
 
 step "Rotating gateway/KIONGA_LOCAL_PASSWORD in OpenBao"
 old_hash="$(file_hash gateway/KIONGA_LOCAL_PASSWORD)"
