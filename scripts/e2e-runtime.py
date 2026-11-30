@@ -12,6 +12,10 @@ duration; the run fails if any step failed. Steps:
                 (its own application, whose upstream holds each request, so the
                 in-flight count the KEDA HTTP add-on scales on is well above target)
   function      a KiongaFunction scales to zero when idle and wakes on a request
+  function-schedule
+                a KiongaFunction with spec.schedules gets its CronJob, a
+                scheduled call reaches the function at zero replicas and the
+                Job succeeds; removing the schedule removes the CronJob
   agent         a KiongaAgent becomes Ready with ready endpoints
   model         a KiongaModelDeployment of a registered MLflow model becomes
                 Ready and returns a prediction
@@ -79,6 +83,9 @@ from typing import Any, Callable, Iterator, Optional
 # Runs as a numeric non-root user (101) and serves HTTP on 8080: the operator
 # runs workloads with runAsNonRoot, which refuses images whose user is root.
 WEB_IMAGE = "nginxinc/nginx-unprivileged:1.28.0-alpine@sha256:c97ff0bf7cbae369953c6da1232ec14ad9f971d66360c5698db0856a4cd657a0"
+# Answers 200 to any method and path on 5678, as user 65532: a schedule's call
+# is a POST, which nginx refuses for a static file.
+HTTP_ECHO = "hashicorp/http-echo:1.0@sha256:fcb75f691c8b0414d670ae570240cbf95502cc18a9ba57e982ecac589760a186"
 BUSYBOX = "busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 # The scale-up step's upstream: GET /?wait=<duration> answers after that long,
 # and WHOAMI_PORT_NUMBER sets the port. The image has no user (root), so the
@@ -634,6 +641,7 @@ class Settings:
     app: str = "e2e-web"
     load_app: str = "e2e-load"
     function: str = "e2e-fn"
+    scheduled_function: str = "e2e-cron"
     timeout: float = 300
     scale_down_seconds: float = 30
     openbao_key_file: str = ""
@@ -687,6 +695,36 @@ def function_manifest(s: Settings) -> dict:
     return {"apiVersion": "kionga.dev/v1alpha1", "kind": "KiongaFunction", "metadata": {"name": s.function, "namespace": s.namespace},
             "spec": {"image": WEB_IMAGE, "port": 8080,
                      "replicas": {"min": 0, "max": 2}, "scaling": {"metric": "requests", "target": 10}, "healthPath": "/"}}
+
+
+def scheduled_function_manifest(s: Settings) -> dict:
+    """A function at zero replicas that its schedule calls every minute."""
+    return {"apiVersion": "kionga.dev/v1alpha1", "kind": "KiongaFunction", "metadata": {"name": s.scheduled_function, "namespace": s.namespace},
+            "spec": {"image": HTTP_ECHO, "port": 5678, "env": [{"name": "ECHO_TEXT", "value": "scheduled"}],
+                     "replicas": {"min": 0, "max": 1}, "scaling": {"metric": "requests", "target": 10},
+                     "schedules": [{"cron": "* * * * *"}]}}
+
+
+def schedule_cronjob_name(function: str, index: int = 0) -> str:
+    """The operator names the CronJob for spec.schedules[index] so."""
+    return f"{function}-cron-{index}"
+
+
+def finished_jobs(jobs: list[dict], cronjob: str) -> tuple[list[str], list[str]]:
+    """(succeeded, failed) names of the Jobs a CronJob owns, oldest first."""
+    owned = [job for job in jobs if any(ref.get("kind") == "CronJob" and ref.get("name") == cronjob
+                                        for ref in (job.get("metadata") or {}).get("ownerReferences") or [])]
+    owned.sort(key=lambda job: (job.get("metadata") or {}).get("creationTimestamp") or "")
+    succeeded, failed = [], []
+    for job in owned:
+        status = job.get("status") or {}
+        name = job["metadata"]["name"]
+        if int(status.get("succeeded") or 0) > 0:
+            succeeded.append(name)
+        elif int(status.get("failed") or 0) > 0 or any(c.get("type") == "Failed" and c.get("status") == "True"
+                                                        for c in status.get("conditions") or []):
+            failed.append(name)
+    return succeeded, failed
 
 
 class Runner:
@@ -874,6 +912,30 @@ class Runner:
         if replicas(self.function_deployment())[0] < 1:
             raise StepFailed("the function answered but its Deployment still has 0 replicas")
         return f"scaled to zero, woke on a request to {hosts[0]} in {time.monotonic() - started:.0f}s"
+
+    def step_function_schedule(self) -> str:
+        name = self.s.scheduled_function
+        cronjob = schedule_cronjob_name(name)
+        self.kube.apply(scheduled_function_manifest(self.s))
+        poll(lambda: self.kube.get("cronjob", cronjob), 120, what=f"CronJob {cronjob}",
+             describe_last=lambda _: describe(self.kube.get("kiongafunction", name)))
+        started = time.monotonic()
+        # The first slot is at most a minute away; the call then wakes the
+        # function from zero through the interceptor.
+        succeeded, failed = poll(lambda: (lambda done: done if done[0] or done[1] else None)(
+            finished_jobs(self.kube.items("jobs"), cronjob)), 300, 5, what=f"a finished Job of {cronjob}",
+            describe_last=lambda _: describe(self.kube.get("kiongafunction", name)))
+        if failed and not succeeded:
+            log = self.kube.run("logs", f"job/{failed[0]}", "--tail", "20")
+            raise StepFailed(f"the scheduled call failed (Job {failed[0]}): {log.strip()[:400]}")
+        log = self.kube.run("logs", f"job/{succeeded[0]}", "--tail", "5").strip()
+        if "answered 200" not in log:
+            raise StepFailed(f"Job {succeeded[0]} succeeded without logging the function's answer: {log[:300]}")
+        fired = time.monotonic() - started
+        # Removing the schedule removes its CronJob.
+        self.kube.run("patch", "kiongafunction", name, "--type=json", "-p", json.dumps([{"op": "remove", "path": "/spec/schedules"}]))
+        poll(lambda: self.kube.get("cronjob", cronjob) is None, 120, what=f"CronJob {cronjob} removed")
+        return f"{cronjob} fired in {fired:.0f}s ({log.splitlines()[-1][:160]}); removed with the schedule"
 
     def step_agent(self) -> str:
         name = "e2e-agent"
@@ -1312,7 +1374,7 @@ class Runner:
                 os.remove(path)
 
 
-STEPS = ["application", "recovery", "scale-up", "function", "agent", "model", "pipeline"]
+STEPS = ["application", "recovery", "scale-up", "function", "function-schedule", "agent", "model", "pipeline"]
 SECRET_STEPS = ["secrets", "secret-rotation", "workload-secret", "transit", "rewrap", "openbao-snapshot"]
 DEPENDS = {"recovery": "application", "rewrap": "transit"}
 
