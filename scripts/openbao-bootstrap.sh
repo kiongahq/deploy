@@ -14,7 +14,9 @@
 #               configure: every policy, role and config it writes is pinned
 #               to the exact values configure sends for the same flags, so the
 #               holder cannot bind a role to another policy, widen a policy or
-#               repoint Kubernetes auth. Needs no token; not for --compose
+#               repoint Kubernetes auth. It only reads mounts and the transit
+#               key, so the first configure runs with the administrator's
+#               token. Needs no token; not for --compose
 #   approle     AppRole login for the OpenBao Agent: a policy that reads only
 #               the --agent-path paths, one role, and with --approle-dir the
 #               role-id and secret-id files (mode 600)
@@ -84,7 +86,7 @@ set -euo pipefail
 me="openbao-bootstrap"
 die() { echo "$me: $*" >&2; exit 1; }
 log() { echo "$me: $*" >&2; }
-usage() { sed -n '2,81p' "$0"; }
+usage() { sed -n '2,83p' "$0"; }
 
 command="${1:-}"
 [[ -n "$command" ]] || { usage; exit 2; }
@@ -275,10 +277,9 @@ elif cmd == "same":
         if have != wanted:
             sys.exit(1)
 elif cmd == "policy-json":
-    # policy-json (--path PATH CAPS | --pin NAME VALUE | --any NAME | --rest)...
-    # prints an ACL policy. A path with pins accepts only those parameters, each
-    # only with its exact value; --any NAME accepts NAME with any value and
-    # --rest any other parameter. OpenBao matches a pinned string as a glob
+    # policy-json (--path PATH CAPS | --pin NAME VALUE | --any NAME)... prints
+    # an ACL policy. A path with pins accepts only those parameters, each only
+    # with its exact value; --any NAME accepts NAME with any value. OpenBao matches a pinned string as a glob
     # when it starts or ends with "*", and an empty value list as any value, so
     # neither may reach a pin.
     paths, current, i = {}, None, 0
@@ -298,9 +299,6 @@ elif cmd == "policy-json":
         elif flag == "--any":
             allowed[args[i + 1]] = []
             i += 2
-        elif flag == "--rest":
-            allowed["*"] = []
-            i += 1
         else:
             sys.exit(f"bad policy-json argument {flag}")
     print(json.dumps({"path": paths}, indent=2))
@@ -842,7 +840,9 @@ cmd_configure() {
 # token can repair drift and nothing else: it cannot bind a role to another
 # policy (token_policies with another value, a comma list or a JSON list, and
 # the policies alias are all refused), widen a policy, bind another service
-# account or point Kubernetes auth at another API server. A release that
+# account or point Kubernetes auth at another API server. It enables no mount
+# and creates no transit key: the first configure, run with the
+# administrator's token, does. A release that
 # changes one of these values needs this policy regenerated and applied by the
 # OpenBao administrator first. tests/test_openbao_configure_policy_live.py
 # proves it against a real OpenBao.
@@ -859,11 +859,11 @@ pin_role() { # pin_role NAME SA NAMESPACE POLICIES(csv) AUDIENCE TTL MAX_TTL
 
 cmd_configure_policy() {
   [[ -z "$compose_project" ]] || die "configure-policy is for Kubernetes installs; with --compose configure runs with the administrator's token"
-  policy_args=(--path sys/mounts read --path sys/auth read
-    --path "sys/mounts/$kv_mount" update --pin type kv --rest
-    --path "sys/mounts/$transit_mount" update --pin type transit --rest
-    --path "sys/auth/$auth_mount" update,sudo --pin type kubernetes --rest
-    --path "$transit_mount/keys/$transit_key" read,update --pin type aes256-gcm96 --pin derived true
+  # Mounts and the transit key are made by the first configure, run with the
+  # administrator's token. This token only reads them: enabling a mount takes
+  # structured options a policy cannot pin, and an empty write to the key path
+  # would create a key configure can never repair.
+  policy_args=(--path sys/mounts read --path sys/auth read --path "$transit_mount/keys/$transit_key" read
     --path "auth/$auth_mount/config" read,update --pin kubernetes_host "$kube_host")
   if [[ -n "$kube_ca_file" ]]; then
     [[ -f "$kube_ca_file" ]] || die "no file $kube_ca_file"
@@ -881,8 +881,7 @@ cmd_configure_policy() {
     check_database_flags
     # The admin password is supplied by the database owner; the pinned URL and
     # user decide where it is used.
-    policy_args+=(--path "sys/mounts/$db_mount" update --pin type database --rest
-      --path "$db_mount/config/$db_config" read,create,update --pin plugin_name postgresql-database-plugin
+    policy_args+=(--path "$db_mount/config/$db_config" read,create,update --pin plugin_name postgresql-database-plugin
       --pin allowed_roles "$release-gateway" --pin connection_url "$db_url" --pin username "$db_admin_user"
       --any password
       --path "$db_mount/roles/$release-gateway" read,create,update --pin db_name "$db_config"

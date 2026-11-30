@@ -501,8 +501,12 @@ def test_configure_policy_pins_every_write_configure_makes(cluster, tmp_path):
     rules = configure_policy(cluster, *DB_FLAGS)
     writes = [[a for a in c["argv"] if not a.startswith("-")] for c in cluster.calls()
               if c["tool"] == "bao" and c["argv"][:1] == ["write"]]
-    writes = [w for w in writes if w[1] != "sys/unseal"]  # init and unseal use the root token
-    assert len(writes) == 7  # transit key, auth config, database connection and role, three roles
+    # Init, unseal and the transit key belong to the ceremony's root token; the
+    # configure token may only read the key.
+    assert rules["transit/keys/kionga-credential"] == {"capabilities": ["read"]}
+    assert not [p for p in rules if p.startswith(("sys/mounts/", "sys/auth/"))]
+    writes = [w for w in writes if w[1] not in ("sys/unseal", "transit/keys/kionga-credential")]
+    assert len(writes) == 6  # auth config, database connection and role, three roles
     for words in writes:
         allowed = rules[words[1]]["allowed_parameters"]
         for field in words[2:]:
