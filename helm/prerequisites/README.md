@@ -66,6 +66,11 @@ scripts/openbao-bootstrap.sh all --kube-context my-cluster --key-file ~/kionga-o
 - `ca --ca-out FILE` writes the CA certificate for
   `--set-file secretStore.openbao.caBundle=FILE`.
 - `reload-tls` makes the servers reread a renewed certificate without sealing.
+- `snapshot --snapshot-file PATH` streams a Raft snapshot of the active server
+  to PATH on your machine (mode 600, never overwritten). `restore
+  --snapshot-file PATH --confirm-restore` puts one back and replaces all data;
+  `--from-other-cluster` restores into a newly initialized cluster, which then
+  unseals with the old cluster's shares.
 
 Every step reads state first, so a rerun changes nothing. The token comes from
 `BAO_TOKEN`, or else the root token in the key file; revoke the root token once
