@@ -187,7 +187,8 @@ def public_up(tmp_path, stub_run):
     for name in ("public-preflight.sh", "check-sandbox-runtime.sh", "container.sh"):
         shutil.copy(ROOT / "scripts" / name, tmp_path / "scripts" / name)
     keys = {name: os.environ[name] for name in ("TRACE_PROXY_PROJECT_KEY", "TRACE_PROXY_KEYS",
-                                                "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY")}
+                                                "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY",
+                                                "BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY", "BLOG_MEDIA_OBJECTSTORE_SECRET_KEY")}
     (tmp_path / ".env").write_text("".join(f"{k}='{v}'\n" for k, v in {**PUBLIC_ENV, **keys}.items()))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
