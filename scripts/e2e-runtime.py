@@ -18,7 +18,9 @@ duration; the run fails if any step failed. Steps:
                 Job succeeds; removing the schedule removes the CronJob
   agent         a KiongaAgent becomes Ready with ready endpoints
   model         a KiongaModelDeployment of a registered MLflow model becomes
-                Ready and returns a prediction
+                Ready and returns a prediction; registered with the gateway,
+                the model's input example route answers with the input example
+                logged with it, and that sample scores on the deployment
   pipeline      a container pipeline runs through the gateway's Kubernetes Jobs
                 executor to success
 
@@ -99,6 +101,10 @@ LOAD_HOLD_SECONDS = 0.5
 LOAD_CLIENTS = 60
 LOAD_SECONDS = 150
 IRIS_SAMPLE = [[5.1, 3.5, 1.4, 0.2], [6.7, 3.0, 5.2, 2.3]]
+# The input example kind/ci/register-model.yaml logs with e2e-iris (iris rows 0,
+# 50 and 100, one per class) and the classes the model predicts for them.
+IRIS_INPUT_EXAMPLE = [[5.1, 3.5, 1.4, 0.2], [7.0, 3.2, 4.7, 1.4], [6.3, 3.3, 6.0, 2.5]]
+IRIS_INPUT_EXAMPLE_CLASSES = [0, 1, 2]
 PIPELINE_SUCCESS = {"succeeded", "success", "completed"}
 PIPELINE_FAILURE = {"failed", "error", "cancelled", "canceled"}
 PLATFORM_SECRETS = {"kionga-system": ["kionga-gateway", "kionga-features", "kionga-storage", "kionga-tracing"],
@@ -205,6 +211,20 @@ def predict_path(url: str, inference_service: str) -> str:
     if "/v1/models/" in path:
         return path + ":predict"
     return f"{path}/v1/models/{inference_service}:predict"
+
+
+def input_example_problem(code: int, body: Any, expected_inputs: list) -> str:
+    """Why a GET /api/v1/models/{id}/input-example answer is not the model's own
+    saved input example, or "" when it is. A signature skeleton (source
+    "signature") or the generic sample means the model was logged without its
+    input example."""
+    if code != 200 or not isinstance(body, dict):
+        return f"input example route returned {code}: {json.dumps(body)[:300]}"
+    if body.get("source") != "input_example":
+        return f"source is {body.get('source')!r}, not the saved input example: {json.dumps(body)[:300]}"
+    if body.get("payload") != {"inputs": expected_inputs}:
+        return f"payload {json.dumps(body.get('payload'))[:300]} is not the logged input example {json.dumps(expected_inputs)}"
+    return ""
 
 
 def owner_kinds(obj: Optional[dict]) -> set[str]:
@@ -972,7 +992,36 @@ class Runner:
         predictions = json.loads(body).get("predictions")
         if not isinstance(predictions, list) or len(predictions) != len(IRIS_SAMPLE):
             raise StepFailed(f"unexpected prediction body: {body[:300]}")
-        return f"{status['url']} predicted {predictions}"
+        with self.gateway_api() as call:
+            inputs = self.model_input_example(call)
+        with self.kube.port_forward(f"svc/{service}", port, namespace) as local:
+            code, body = Http(None).request("POST", f"http://127.0.0.1:{local}{predict}", body={"instances": inputs}, timeout=60)
+        try:
+            scored = json.loads(body).get("predictions") if code == 200 else None
+        except (ValueError, AttributeError):
+            scored = None
+        if scored != IRIS_INPUT_EXAMPLE_CLASSES:
+            raise StepFailed(f"the input example did not score as {IRIS_INPUT_EXAMPLE_CLASSES}: {code} {body[:300]}")
+        return f"{status['url']} predicted {predictions}; the gateway served its input example, which scored {IRIS_INPUT_EXAMPLE_CLASSES}"
+
+    def model_input_example(self, call: Callable[..., tuple[int, Any]]) -> list:
+        """Registers the MLflow model version with the gateway in a new project
+        and returns the rows of the input example the gateway serves for it
+        (what the console's Test dialog offers)."""
+        code, project = call("POST", "/api/v1/projects", {"name": f"e2e-model-{int(time.time())}", "description": "kind e2e",
+                                                          "template": "blank"})
+        project_id = project.get("id") or (project.get("project") or {}).get("id")
+        if code >= 300 or not project_id:
+            raise StepFailed(f"POST /api/v1/projects returned {code}: {json.dumps(project)[:300]}")
+        code, model = call("POST", "/api/v1/models", {"project_id": project_id, "name": self.s.model_name, "version": self.s.model_version,
+                                                      "artifact_uri": f"models:/{self.s.model_name}/{self.s.model_version}"})
+        if code >= 300 or not model.get("id"):
+            raise StepFailed(f"POST /api/v1/models returned {code}: {json.dumps(model)[:300]}")
+        code, body = call("GET", f"/api/v1/models/{model['id']}/input-example")
+        problem = input_example_problem(code, body, IRIS_INPUT_EXAMPLE)
+        if problem:
+            raise StepFailed(problem)
+        return body["payload"]["inputs"]
 
     def step_pipeline(self) -> str:
         # Local sign-in sessions live in one gateway replica's memory, so every
