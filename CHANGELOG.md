@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.2](https://github.com/kiongahq/deploy/compare/v0.2.1...v0.2.2) (2026-11-30)
+
+
+### Features
+
+* **compose:** OpenBao secrets for Compose and the single-server install ([#69](https://github.com/kiongahq/deploy/issues/69)) ([4028d35](https://github.com/kiongahq/deploy/commit/4028d35b5b6ba71edcdbf8109ba6826094e8c41d))
+* **openbao:** credential rewrap Job on Kubernetes and Raft snapshot/restore commands ([#70](https://github.com/kiongahq/deploy/issues/70)) ([d7d15a0](https://github.com/kiongahq/deploy/commit/d7d15a021c2b1f9bba15d8914b031b179c886dbf))
+* **secrets:** OpenBao as the default secret store on Kubernetes ([0070ce3](https://github.com/kiongahq/deploy/commit/0070ce3bbc2c44243ff9a7295f1f077d46bfd85a))
+
+
+### Fixes
+
+* **ci:** send smoke writes as JSON so the Pressure lane passes ([#71](https://github.com/kiongahq/deploy/issues/71)) ([e06d034](https://github.com/kiongahq/deploy/commit/e06d034447fe82f777999ebdb0d63203af2a91be))
+
 ## [0.2.1](https://github.com/kiongahq/deploy/compare/v0.2.0...v0.2.1) (2026-11-24)
 
 
