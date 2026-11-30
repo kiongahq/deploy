@@ -75,7 +75,7 @@ def test_workload_secret_manifests():
 
 
 def test_secret_steps_are_separate_from_the_runtime_steps():
-    assert e2e.SECRET_STEPS == ["secrets", "secret-rotation", "workload-secret"]
+    assert e2e.SECRET_STEPS == ["secrets", "secret-rotation", "workload-secret", "transit", "rewrap", "openbao-snapshot"]
     assert not set(e2e.SECRET_STEPS) & set(e2e.STEPS)
     for step in e2e.SECRET_STEPS:
         assert callable(getattr(e2e.Runner, "step_" + step.replace("-", "_")))
@@ -93,7 +93,7 @@ def test_cli_accepts_secret_steps(tmp_path, monkeypatch):
     ran = []
     monkeypatch.setattr(e2e, "run_steps", lambda runner, selected: ran.extend(selected) or [])
     assert e2e.main(["--context", "c", "--base-domain", "d", "--gateway-url", "g", "--agent-image", "a", "--local-password-file", str(password),
-                     "--openbao-key-file", "k", "--steps", "secrets,secret-rotation,workload-secret"]) == 0
+                     "--openbao-key-file", "k", "--steps", ",".join(e2e.SECRET_STEPS)]) == 0
     assert ran == e2e.SECRET_STEPS
 
 
