@@ -64,7 +64,9 @@ scripts/openbao-bootstrap.sh all --kube-context my-cluster --key-file ~/kionga-o
   runs it for you. Pass the same flags as `configure`. Every role, policy and
   Kubernetes auth setting it can write is pinned to the exact value `configure`
   sends, so the holder cannot bind a role to another policy, widen a policy or
-  point Kubernetes auth at another API server. When a release or your flags
+  point Kubernetes auth at another API server. It only reads mounts and the
+  transit key, so run the first `configure` with your own token. When a release
+  or your flags
   change one of those values, regenerate it, review the difference and apply it
   with your own token before the next `configure`.
 - `seed` writes platform secrets without printing them:

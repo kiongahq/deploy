@@ -129,8 +129,10 @@ def postgres():
 
 @pytest.fixture(scope="module")
 def install(bao, postgres, tmp_path_factory):
-    """configure-policy written by root, then configure run by a token holding
-    only that policy (and default)."""
+    """The ceremony: configure with root, which makes the mounts and the transit
+    key, and the generated policy written by root. Then the roles, policies and
+    auth config are removed or changed, and a token holding only that policy
+    (and default) runs configure, so it has to create and repair them."""
     tmp = tmp_path_factory.mktemp("install")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=kube-ca",
                     "-keyout", str(tmp / "ca.key"), "-out", str(tmp / "ca.crt")], check=True, capture_output=True)
@@ -142,11 +144,20 @@ def install(bao, postgres, tmp_path_factory):
              f"postgresql://{{{{username}}}}:{{{{password}}}}@{postgres[0]}/postgres?sslmode=disable",
              "--database-admin-user", "postgres"]
     run_flags = flags + ["--database-admin-password-file", str(tmp / "pg-password")]
+    ceremony = bao.script("root", "configure", *run_flags)
+    assert ceremony.returncode == 0, ceremony.stderr
     generated = bao.script("", "configure-policy", *flags)
     assert generated.returncode == 0, generated.stderr
     policy = json.loads(generated.stdout)
     bao.cli("root", "policy", "write", "kionga-operator-configure", "-", stdin=generated.stdout)
     token = bao.cli("root", "token", "create", "-policy=kionga-operator-configure", "-ttl=1h", "-field=token")
+    for role in ROLES:
+        bao.cli("root", "delete", f"auth/kubernetes/role/{role}")
+    for name in POLICIES:
+        bao.cli("root", "policy", "delete", name)
+    bao.cli("root", "delete", "database/roles/kionga-gateway")
+    bao.cli("root", "write", "auth/kubernetes/config", "kubernetes_host=https://drifted.example.test:6443",
+            f"kubernetes_ca_cert=@{tmp / 'ca.crt'}")
     return {"token": token, "flags": run_flags, "policy": policy, "first": bao.script(token, "configure", *run_flags)}
 
 
@@ -168,6 +179,9 @@ def test_configure_token_runs_configure_and_the_second_run_writes_nothing(bao, i
     first = install["first"]
     assert first.returncode == 0, first.stderr
     assert "roles kionga-platform, kionga-workspace, kionga-gateway" in first.stderr
+    for name in [*(f"role {r} written" for r in ROLES), *(f"policy {p} written" for p in POLICIES),
+                 "database role kionga-gateway written", "Kubernetes auth config written"]:
+        assert name in first.stderr, name
     platform = bao.read("auth/kubernetes/role/kionga-platform")
     assert platform["token_policies"] == ["kionga-platform-read"]
     assert bao.read("auth/kubernetes/role/kionga-gateway")["token_policies"] == ["kionga-gateway-transit", "kionga-gateway-database"]
@@ -226,9 +240,17 @@ ESCALATIONS = [
     ("auth/kubernetes/config", {"kubernetes_ca_cert": "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n"}),
     ("auth/kubernetes/config", {"disable_local_ca_jwt": True}),
     ("auth/kubernetes/config", {"pem_keys": "-----BEGIN PUBLIC KEY-----\nx\n-----END PUBLIC KEY-----\n"}),
-    # Transit key, database engine, mounts and token creation.
+    # Mounts and the transit key belong to the ceremony; the token only reads them.
+    ("sys/mounts/kionga", {"type": "kv", "options": {"version": "2"}}),
+    ("sys/mounts/kionga-2", {"type": "kv"}),
+    ("sys/mounts/database", {"type": "database"}),
+    ("sys/auth/kubernetes", {"type": "kubernetes"}),
+    ("sys/auth/userpass", {"type": "userpass"}),
+    ("transit/keys/kionga-credential", {}),
+    ("transit/keys/kionga-credential", {"type": "aes256-gcm96", "derived": "true"}),
     ("transit/keys/kionga-credential", {"exportable": True}),
     ("transit/keys/kionga-credential", {"allow_plaintext_backup": True}),
+    ("transit/keys/kionga-other", {"type": "aes256-gcm96"}),
     ("transit/keys/kionga-credential/config", {"deletion_allowed": True}),
     ("database/config/kionga-postgres", {"connection_url": "postgresql://{{username}}:{{password}}@attacker:5432/x"}),
     ("database/config/kionga-postgres", {"allowed_roles": "*"}),
@@ -250,6 +272,43 @@ def test_every_escalation_is_refused_and_changes_nothing(bao, install, path, bod
     status, text = bao.request(install["token"], "POST", path, body)
     assert status == 403 and "permission denied" in text, (status, text)
     assert snapshot(bao) == before
+
+
+def writable(install):
+    return sorted(p for p, rule in install["policy"]["path"].items() if {"create", "update"} & set(rule["capabilities"]))
+
+
+def test_only_roles_policies_auth_config_and_database_are_writable(install):
+    assert writable(install) == sorted(
+        [f"auth/kubernetes/role/{r}" for r in ROLES] + [f"sys/policies/acl/{p}" for p in POLICIES]
+        + ["auth/kubernetes/config", "database/config/kionga-postgres", "database/roles/kionga-gateway"])
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_an_empty_write_changes_nothing(bao, install, method):
+    """OpenBao skips parameter checks on a request with no data, so an empty
+    body reaches every writable path. None of them may change anything."""
+    before = snapshot(bao)
+    for path in writable(install):
+        bao.request(install["token"], method, path, {})
+        assert snapshot(bao) == before, path
+
+
+def test_an_empty_write_creates_nothing(bao, install):
+    """The same on a missing object: an empty create makes no role, policy or
+    database role that configure would then have to repair."""
+    missing = [f"auth/kubernetes/role/{r}" for r in ROLES] + [f"sys/policies/acl/{p}" for p in POLICIES]
+    missing.append("database/roles/kionga-gateway")
+    try:
+        for path in missing:
+            bao.cli("root", "delete", path)
+            bao.request(install["token"], "POST", path, {})
+            status, text = bao.request("root", "GET", path)
+            assert status == 404, (path, status, text)
+    finally:
+        repaired = bao.script(install["token"], "configure", *install["flags"])
+    assert repaired.returncode == 0, repaired.stderr
+    assert bao.read("auth/kubernetes/role/kionga-platform")["token_policies"] == ["kionga-platform-read"]
 
 
 def test_patch_is_refused(bao, install):
