@@ -772,7 +772,11 @@ class Runner:
             inputs = self.model_input_example(call)
         with self.kube.port_forward(f"svc/{service}", port, namespace) as local:
             code, body = Http(None).request("POST", f"http://127.0.0.1:{local}{predict}", body={"instances": inputs}, timeout=60)
-        if code != 200 or json.loads(body).get("predictions") != IRIS_INPUT_EXAMPLE_CLASSES:
+        try:
+            scored = json.loads(body).get("predictions") if code == 200 else None
+        except (ValueError, AttributeError):
+            scored = None
+        if scored != IRIS_INPUT_EXAMPLE_CLASSES:
             raise StepFailed(f"the input example did not score as {IRIS_INPUT_EXAMPLE_CLASSES}: {code} {body[:300]}")
         return f"{status['url']} predicted {predictions}; the gateway served its input example, which scored {IRIS_INPUT_EXAMPLE_CLASSES}"
 
