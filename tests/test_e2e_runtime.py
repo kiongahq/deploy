@@ -271,3 +271,61 @@ def test_model_input_example_fails_when_registration_is_refused():
         return (201, {"id": "prj-1"}) if path == "/api/v1/projects" else (403, {"error": "access_denied"})
     with pytest.raises(e2e.StepFailed, match="POST /api/v1/models returned 403"):
         model_runner().model_input_example(call)
+
+
+class ModelKube:
+    def __init__(self):
+        self.applied = []
+
+    def apply(self, manifest):
+        self.applied.append(manifest)
+
+    def get(self, kind, name, namespace=None):
+        return dict(ready(), status=dict(ready()["status"], storageURI="s3://kionga-models/m",
+                                         url="http://e2e-iris-predictor.kionga-workloads.svc.cluster.local"))
+
+    def port_forward(self, target, port, namespace=None):
+        from contextlib import nullcontext
+        return nullcontext(18080)
+
+
+def model_step(monkeypatch, sample_answer):
+    """step_model with a fake cluster, gateway and predictor; sample_answer is
+    the predictor's (status, body) for the input example rows."""
+    runner = model_runner()
+    runner.kube = ModelKube()
+    posted = []
+
+    class FakeHttp:
+        def __init__(self, ca_file):
+            pass
+
+        def request(self, method, url, body=None, timeout=30):
+            posted.append(body)
+            if body == {"instances": e2e.IRIS_SAMPLE}:
+                return 200, json.dumps({"predictions": [0, 2]})
+            return sample_answer
+
+    monkeypatch.setattr(e2e, "Http", FakeHttp)
+    from contextlib import contextmanager
+
+    @contextmanager
+    def gateway_api():
+        yield lambda method, path, payload=None: {"/api/v1/projects": (201, {"id": "prj-1"}),
+                                                  "/api/v1/models": (201, {"id": "mdl-1"})}.get(path, (200, SAVED))
+    runner.gateway_api = gateway_api
+    return runner, posted
+
+
+def test_model_step_scores_the_gateway_sample_on_the_deployment(monkeypatch):
+    runner, posted = model_step(monkeypatch, (200, json.dumps({"predictions": e2e.IRIS_INPUT_EXAMPLE_CLASSES})))
+    assert "scored [0, 1, 2]" in runner.step_model()
+    assert posted == [{"instances": e2e.IRIS_SAMPLE}, {"instances": e2e.IRIS_INPUT_EXAMPLE}]
+
+
+@pytest.mark.parametrize("answer", [(200, "<html>not json</html>"), (200, json.dumps({"predictions": [0, 0, 0]})),
+                                    (500, json.dumps({"error": "boom"})), (200, json.dumps(["no", "object"]))])
+def test_model_step_fails_when_the_sample_does_not_score(monkeypatch, answer):
+    runner, _ = model_step(monkeypatch, answer)
+    with pytest.raises(e2e.StepFailed, match="did not score"):
+        runner.step_model()
