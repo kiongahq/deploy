@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Clone platform operator
@@ -70,7 +70,7 @@ jobs:
       KIONGA_SRC: ${{ github.workspace }}/src
       KIONGA_GIT_BASE: https://github.com/kiongahq/
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Clone the components
@@ -99,7 +99,7 @@ jobs:
       OPENBAO_CLI_VERSION: "2.7.3"
       OPENBAO_CLI_SHA256: 131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -144,7 +144,7 @@ jobs:
       KIONGA_ENGINE: docker
       KIONGA_OPENBAO_RENDER_SECONDS: "5"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Clone the platform (gateway source)
