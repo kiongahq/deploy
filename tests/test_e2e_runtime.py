@@ -143,12 +143,16 @@ def test_manifests_are_valid_against_the_crd_schemas():
         for doc in yaml.safe_load_all(path.read_text()):
             if doc:
                 crds[doc["spec"]["names"]["kind"]] = doc["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
-    for manifest in (e2e.application_manifest(settings), e2e.function_manifest(settings)):
+    for manifest in (e2e.application_manifest(settings), e2e.load_app_manifest(settings), e2e.function_manifest(settings),
+                     e2e.scheduled_function_manifest(settings)):
         schema = crds[manifest["kind"]]
         assert set(manifest["spec"]) <= set(schema["properties"]), manifest["kind"]
         assert manifest["spec"]["scaling"]["metric"] in schema["properties"]["scaling"]["properties"]["metric"]["enum"]
     assert e2e.function_manifest(settings)["spec"]["replicas"]["min"] == 0
-    assert "@sha256:" in e2e.WEB_IMAGE and "@sha256:" in e2e.BUSYBOX
+    assert "@sha256:" in e2e.WEB_IMAGE and "@sha256:" in e2e.BUSYBOX and "@sha256:" in e2e.LOAD_IMAGE and "@sha256:" in e2e.HTTP_ECHO
+    scheduled = e2e.scheduled_function_manifest(settings)["spec"]
+    assert scheduled["schedules"] == [{"cron": "* * * * *"}] and scheduled["replicas"]["min"] == 0
+    assert len(e2e.schedule_cronjob_name(settings.scheduled_function)) <= 52
 
 
 class FakeRunner:
@@ -170,8 +174,8 @@ def test_run_steps_continues_after_a_failure_and_skips_dependents():
     runner = FakeRunner(fail={"application", "model"})
     results = e2e.run_steps(runner, e2e.STEPS)
     status = {r["step"]: r["status"] for r in results}
-    assert status == {"application": "failed", "recovery": "skipped", "scale-up": "skipped", "function": "passed",
-                      "agent": "passed", "model": "failed", "pipeline": "passed"}
+    assert status == {"application": "failed", "recovery": "skipped", "scale-up": "passed", "function": "passed",
+                      "function-schedule": "passed", "agent": "passed", "model": "failed", "pipeline": "passed"}
     assert "recovery" not in runner.ran
     assert json.dumps(results)
 
@@ -329,3 +333,181 @@ def test_model_step_fails_when_the_sample_does_not_score(monkeypatch, answer):
     runner, _ = model_step(monkeypatch, answer)
     with pytest.raises(e2e.StepFailed, match="did not score"):
         runner.step_model()
+
+
+def test_drive_load_stops_when_told_and_reports_its_rate():
+    stop = e2e.threading.Event()
+    calls = {"n": 0}
+
+    def request():
+        calls["n"] += 1
+        if calls["n"] >= 20:
+            stop.set()
+        return "200"
+    result = e2e.drive_load(request, 3, 3600, stop=stop)
+    assert stop.is_set() and 20 <= result.sent <= 22 and result.seconds < 60
+    assert result.summary().startswith(f"{result.sent}/{result.sent} requests OK in ")
+
+
+KEDA_HPA = {"metadata": {"name": "keda-hpa-e2e-load-so", "ownerReferences": [{"kind": "ScaledObject", "name": "e2e-load-so"}]},
+            "spec": {"metrics": [{"type": "External", "external": {"target": {"type": "AverageValue", "averageValue": "1"}}}]},
+            "status": {"currentReplicas": 1, "desiredReplicas": 4,
+                       "currentMetrics": [{"type": "External", "external": {"current": {"averageValue": "52"}}}],
+                       "conditions": [{"type": "ScalingLimited", "status": "True", "reason": "TooManyReplicas", "message": "capped"}]}}
+
+
+def test_hpa_metric_and_summary_read_the_keda_external_metric():
+    assert e2e.hpa_metric(KEDA_HPA) == "52/1"
+    assert e2e.hpa_metric({"metadata": {"name": "h"}, "status": {}}) == "?"
+    assert e2e.hpa_metric(None) == "no HPA"
+    line = e2e.hpa_summary(KEDA_HPA)
+    assert "current=1 desired=4" in line and "metric=52/1" in line and "ScalingLimited=True(TooManyReplicas: capped)" in line
+
+
+def test_events_for_keeps_the_newest_about_the_named_objects():
+    items = [{"involvedObject": {"kind": "Pod", "name": "a"}, "lastTimestamp": "2026-01-01T00:00:0%dZ" % i, "type": "Normal",
+              "reason": f"R{i}", "message": "m"} for i in (3, 1, 2)]
+    items.append({"involvedObject": {"kind": "Pod", "name": "other"}, "lastTimestamp": "2026-01-01T00:00:09Z", "reason": "X"})
+    lines = e2e.events_for(items, {"a"}, limit=2)
+    assert [line.split()[3] for line in lines] == ["R2:", "R3:"]
+
+
+def test_load_app_holds_each_request_on_a_non_root_port_matching_the_spec():
+    settings = e2e.Settings(context="c", namespace="ns", base_domain="d", gateway_url="g", ca_file=None, agent_image="a",
+                            local_user="u", local_password="p", model_name="m", model_version="1")
+    spec = e2e.load_app_manifest(settings)["spec"]
+    assert spec["image"] == e2e.LOAD_IMAGE and spec["runAsUser"] > 0
+    assert {"name": "WHOAMI_PORT_NUMBER", "value": str(spec["port"])} in spec["env"]
+    assert spec["scaling"] == e2e.application_manifest(settings)["spec"]["scaling"]
+    assert spec["replicas"]["max"] > spec["replicas"]["min"] == 1
+
+
+def event(kind, name, reason):
+    return {"involvedObject": {"kind": kind, "name": name}, "type": "Warning", "reason": reason, "message": "m"}
+
+
+class ScaleKube:
+    """The objects step_scale_up reads, with generated names that differ from
+    the application's, and the Deployment's desired replicas rising to
+    `scale_to` on the `scale_after`th read (never when 0)."""
+
+    def __init__(self, scale_after=0, scale_to=4):
+        self.reads, self.scale_after, self.scale_to, self.applied = 0, scale_after, scale_to, []
+
+    def apply(self, manifest):
+        self.applied.append(manifest)
+
+    def get(self, kind, name, namespace=None):
+        return ready()
+
+    def items(self, kind, namespace=None):
+        if kind == "deployments":
+            self.reads += 1
+            desired = self.scale_to if self.scale_after and self.reads >= self.scale_after else 1
+            return [{"metadata": {"name": "e2e-load", "ownerReferences": [{"kind": "KiongaApplication", "name": "e2e-load"}]},
+                     "spec": {"replicas": desired, "selector": {"matchLabels": {"app": "e2e-load"}}}, "status": {"readyReplicas": 1}}]
+        return {
+            "httpscaledobjects.http.keda.sh": [{"metadata": {"name": "e2e-load-httpso", "ownerReferences": [{"kind": "KiongaApplication", "name": "e2e-load"}]},
+                                                "status": {"conditions": [{"type": "Ready", "status": "True", "reason": "Reconciled"}]}}],
+            "scaledobjects.keda.sh": [{"metadata": {"name": "e2e-load-so", "ownerReferences": [{"kind": "HTTPScaledObject", "name": "e2e-load-httpso"}]},
+                                       "status": {"conditions": [{"type": "Active", "status": "False", "reason": "ScalerNotActive"}]}}],
+            "horizontalpodautoscalers": [KEDA_HPA],
+            "replicasets": [{"metadata": {"name": "e2e-load-7d9", "ownerReferences": [{"kind": "Deployment", "name": "e2e-load"}]}},
+                            {"metadata": {"name": "e2e-load-other-1", "ownerReferences": [{"kind": "Deployment", "name": "e2e-load-other"}]}}],
+            "events": [event("HorizontalPodAutoscaler", "keda-hpa-e2e-load-so", "FailedGetExternalMetric"),
+                       event("ScaledObject", "e2e-load-so", "KEDAScalerFailed"), event("ReplicaSet", "e2e-load-7d9", "SuccessfulCreate"),
+                       event("Pod", "e2e-load-7d9-x", "Pulled"), event("Pod", "e2e-load-other-1-y", "Unrelated")],
+        }[kind]
+
+    def run(self, *args, namespace=None):
+        if args[:2] == ("get", "pods") and "json" in args:
+            return json.dumps({"items": [{"metadata": {"name": "e2e-load-7d9-x"}, "status": {"phase": "Running"}, "spec": {"nodeName": "w1"}}]})
+        return "keda-add-ons-http-interceptor-1   1/1   Running"
+
+
+class RecordingHttp:
+    """Answers 200, holding a request for its ?wait= duration unless `ignore_wait`."""
+
+    def __init__(self, ignore_wait=False):
+        self.urls, self.ignore_wait = [], ignore_wait
+
+    def request(self, method, url, timeout=30, **_):
+        self.urls.append(url)
+        wait = e2e.urllib.parse.parse_qs(e2e.urllib.parse.urlsplit(url).query).get("wait")
+        e2e.time.sleep(int(wait[0].removesuffix("ms")) / 1000 if wait and not self.ignore_wait else 0.001)
+        return 200, "Hostname: e2e-load"
+
+
+def scale_runner(kube, monkeypatch, http=None):
+    settings = e2e.Settings(context="c", namespace="kionga-workloads", base_domain="apps.example", gateway_url="g", ca_file=None,
+                            agent_image="a", local_user="u", local_password="p", model_name="m", model_version="1")
+    real_poll = e2e.poll
+
+    def fast_poll(check, timeout, interval=3.0, **kwargs):
+        clock = FakeClock()
+        return real_poll(check, timeout, interval, clock=clock, sleep=lambda s: (clock.sleep(s), e2e.time.sleep(0.01)), **kwargs)
+    monkeypatch.setattr(e2e, "poll", fast_poll)
+    monkeypatch.setattr(e2e, "LOAD_HOLD_SECONDS", 0.02)
+    return e2e.Runner(settings, kube, http or RecordingHttp())
+
+
+def test_scale_up_loads_its_own_slow_application_and_stops_once_scaled(monkeypatch):
+    kube = ScaleKube(scale_after=3)
+    runner = scale_runner(kube, monkeypatch)
+    started = e2e.time.monotonic()
+    detail = runner.step_scale_up()
+    assert e2e.time.monotonic() - started < 30, "the load stops once the replica count rises"
+    assert kube.applied == [e2e.load_app_manifest(runner.s)]
+    assert detail.startswith("replicas 1 -> 4 after ") and "requests OK" in detail
+    load = [url for url in runner.http.urls if "?" in url]
+    assert len(load) > 1 and set(load) == {"https://e2e-load.apps.example/?wait=20ms"}
+
+
+def test_scale_up_refuses_an_upstream_that_does_not_hold_requests(monkeypatch):
+    runner = scale_runner(ScaleKube(scale_after=1), monkeypatch, RecordingHttp(ignore_wait=True))
+    with pytest.raises(e2e.StepFailed, match=r"answered in 0\.\d+s, sooner than the 0\.02s hold"):
+        runner.step_scale_up()
+    assert sum("?" in url for url in runner.http.urls) == 1, "no load is sent"
+
+
+def test_scale_up_failure_reports_load_timeline_and_scaler_state(monkeypatch):
+    runner = scale_runner(ScaleKube(scale_after=0), monkeypatch)
+    monkeypatch.setattr(e2e, "LOAD_SECONDS", 1)
+    with pytest.raises(e2e.StepFailed) as failed:
+        runner.step_scale_up()
+    message = str(failed.value)
+    assert "waiting for more than 1 replicas under load" in message
+    assert "\nload: " in message and "requests OK in" in message
+    assert "timeline: 0s desired=1 ready=1 metric=52/1" in message
+    assert "ScaledObject: phase=? Active=False(ScalerNotActive: )" in message
+    assert "HPA: keda-hpa-e2e-load-so: current=1 desired=4" in message
+    assert "Pods: e2e-load-7d9-x Running on w1" in message
+    for reason in ("FailedGetExternalMetric", "KEDAScalerFailed", "SuccessfulCreate", "Pulled"):
+        assert reason in message
+    assert "Unrelated" not in message
+
+
+def test_little_law_keeps_the_in_flight_count_far_above_the_scaling_threshold():
+    """The numbers the scale-up step depends on: LOAD_CLIENTS clients each
+    holding a request for LOAD_HOLD_SECONDS, against up to 0.5 s of client
+    overhead per request, keep at least LOAD_CLIENTS x hold / (hold + 0.5) in
+    flight. The HPA adds a replica only above target x 1.1 per replica; require
+    5x that at the maximum replica count so any single scaler read scales."""
+    hold = e2e.LOAD_HOLD_SECONDS
+    in_flight = e2e.LOAD_CLIENTS * hold / (hold + 0.5)
+    spec = e2e.load_app_manifest(e2e.Settings(context="c", namespace="n", base_domain="d", gateway_url="g", ca_file=None, agent_image="a",
+                                              local_user="u", local_password="p", model_name="m", model_version="1"))["spec"]
+    assert in_flight >= 5 * spec["scaling"]["target"] * 1.1 * spec["replicas"]["max"]
+
+
+def test_finished_jobs_reads_only_the_cronjobs_own_jobs():
+    def job(name, owner, created, **status):
+        return {"metadata": {"name": name, "creationTimestamp": created,
+                             "ownerReferences": [{"kind": "CronJob", "name": owner}]}, "status": status}
+    jobs = [job("fn-cron-0-2", "fn-cron-0", "2026-11-30T10:02:00Z", succeeded=1),
+            job("fn-cron-0-1", "fn-cron-0", "2026-11-30T10:01:00Z", failed=1),
+            job("fn-cron-0-3", "fn-cron-0", "2026-11-30T10:03:00Z", active=1),
+            job("fn-cron-0-4", "fn-cron-0", "2026-11-30T10:04:00Z", conditions=[{"type": "Failed", "status": "True"}]),
+            job("other-1", "other-cron-0", "2026-11-30T10:00:00Z", succeeded=1)]
+    assert e2e.finished_jobs(jobs, "fn-cron-0") == (["fn-cron-0-2"], ["fn-cron-0-1", "fn-cron-0-4"])
+    assert e2e.finished_jobs([], "fn-cron-0") == ([], [])

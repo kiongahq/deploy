@@ -67,6 +67,35 @@ apply_namespace() {
   fi
 }
 
+# wait_for_kserve_webhook: a server-side dry run of a ClusterServingRuntime goes
+# through KServe's validating webhook and creates nothing; retry until it is
+# admitted (up to 5 minutes).
+wait_for_kserve_webhook() {
+  echo "+ $(printf '%s ' kubectl "${kube[@]+"${kube[@]}"}")apply --dry-run=server -f - (ClusterServingRuntime probe, retried until the KServe webhook answers)"
+  [[ $dry_run -eq 0 ]] || return 0
+  local probe out attempt
+  probe='apiVersion: serving.kserve.io/v1alpha1
+kind: ClusterServingRuntime
+metadata:
+  name: kionga-webhook-probe
+spec:
+  supportedModelFormats:
+    - name: kionga-webhook-probe
+  containers:
+    - name: kserve-container
+      image: registry.k8s.io/pause:3.10'
+  for attempt in $(seq 1 60); do
+    if out="$(printf '%s\n' "$probe" | kubectl "${kube[@]+"${kube[@]}"}" apply --dry-run=server -f - 2>&1)"; then
+      echo "KServe webhook is answering (attempt $attempt)"
+      return 0
+    fi
+    echo "KServe webhook not ready yet (attempt $attempt): ${out##*$'\n'}" >&2
+    sleep 5
+  done
+  echo "The KServe webhook did not answer within 5 minutes; check: kubectl -n kserve get pods,endpoints" >&2
+  return 1
+}
+
 if [[ $dry_run -eq 0 ]]; then
   command -v helm >/dev/null || { echo "helm is required" >&2; exit 1; }
   command -v kubectl >/dev/null || { echo "kubectl is required" >&2; exit 1; }
@@ -128,6 +157,9 @@ if ! skipped kserve; then
     --set kserve.controller.deploymentMode=Standard \
     --set kserve.controller.gateway.disableIngressCreation=true \
     --set kserve.controller.gateway.disableIstioVirtualHost=true --wait --timeout 10m
+  # helm --wait sees the webhook pod Ready before its Service answers; the
+  # runtime configs then fail with "connection refused" on the webhook.
+  wait_for_kserve_webhook
   run helm upgrade --install kserve-runtime-configs "$(release kserve-runtime-configs)" "${helm_ctx[@]+"${helm_ctx[@]}"}" --namespace kserve \
     --set kserve.servingruntime.enabled=true --wait --timeout 10m
 fi
