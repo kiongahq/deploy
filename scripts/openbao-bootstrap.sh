@@ -10,6 +10,13 @@
 #   configure   KV v2 at kionga/, transit key kionga-credential, Kubernetes auth,
 #               one policy and role per consumer, optional database engine.
 #               With --compose: KV, the transit key and approle; no Kubernetes auth
+#   configure-policy  print (JSON) the policy for a token that may only run
+#               configure: every policy, role and config it writes is pinned
+#               to the exact values configure sends for the same flags, so the
+#               holder cannot bind a role to another policy, widen a policy or
+#               repoint Kubernetes auth. It only reads mounts and the transit
+#               key, so the first configure runs with the administrator's
+#               token. Needs no token; not for --compose
 #   approle     AppRole login for the OpenBao Agent: a policy that reads only
 #               the --agent-path paths, one role, and with --approle-dir the
 #               role-id and secret-id files (mode 600)
@@ -79,13 +86,13 @@ set -euo pipefail
 me="openbao-bootstrap"
 die() { echo "$me: $*" >&2; exit 1; }
 log() { echo "$me: $*" >&2; }
-usage() { sed -n '2,76p' "$0"; }
+usage() { sed -n '2,83p' "$0"; }
 
 command="${1:-}"
 [[ -n "$command" ]] || { usage; exit 2; }
 shift
 case "$command" in
-  all|init|unseal|configure|approle|seed|tls|ca|reload-tls|status|snapshot|restore) ;;
+  all|init|unseal|configure|configure-policy|approle|seed|tls|ca|reload-tls|status|snapshot|restore) ;;
   -h|--help|help) usage; exit 0 ;;
   *) echo "$me: unknown command $command" >&2; usage >&2; exit 2 ;;
 esac
@@ -166,8 +173,9 @@ if [[ -n "$compose_project" ]]; then
 fi
 
 command -v python3 >/dev/null || die "python3 is required"
-# tls only runs openssl; every other command talks to an OpenBao.
-if [[ "$command" == tls ]]; then
+# tls only runs openssl and configure-policy only prints; every other command
+# talks to an OpenBao.
+if [[ "$command" == tls || "$command" == configure-policy ]]; then
   :
 elif [[ -n "$addr" ]]; then
   command -v bao >/dev/null || die "bao (the OpenBao CLI) is required with --addr"
@@ -268,6 +276,32 @@ elif cmd == "same":
             wanted = sorted(wanted)
         if have != wanted:
             sys.exit(1)
+elif cmd == "policy-json":
+    # policy-json (--path PATH CAPS | --pin NAME VALUE | --any NAME)... prints
+    # an ACL policy. A path with pins accepts only those parameters, each only
+    # with its exact value; --any NAME accepts NAME with any value. OpenBao matches a pinned string as a glob
+    # when it starts or ends with "*", and an empty value list as any value, so
+    # neither may reach a pin.
+    paths, current, i = {}, None, 0
+    while i < len(args):
+        flag = args[i]
+        if flag == "--path":
+            current = paths.setdefault(args[i + 1], {"capabilities": args[i + 2].split(",")})
+            i += 3
+            continue
+        allowed = current.setdefault("allowed_parameters", {})
+        if flag == "--pin":
+            name, value = args[i + 1], args[i + 2]
+            if value.startswith("*") or value.endswith("*"):
+                sys.exit(f"pinned value for {name} would be a glob")
+            allowed.setdefault(name, []).append(value)
+            i += 3
+        elif flag == "--any":
+            allowed[args[i + 1]] = []
+            i += 2
+        else:
+            sys.exit(f"bad policy-json argument {flag}")
+    print(json.dumps({"path": paths}, indent=2))
 else:
     sys.exit(f"unknown helper {cmd}")
 PY
@@ -477,6 +511,23 @@ policy_gateway_database() {
   printf 'path "%s/creds/%s" {\n  capabilities = ["read"]\n}\n' "$db_mount" "$release-gateway"
 }
 
+# The Kubernetes-auth policies and roles configure writes. configure and
+# configure-policy both read these two lists, so the policy that limits a
+# configure token pins exactly what configure sends.
+each_policy() { # each_policy CALLBACK: CALLBACK NAME TEXT
+  "$1" "$release-platform-read" "$(policy_platform)"
+  "$1" "$release-workspace-read" "$(policy_workspace)"
+  "$1" "$release-gateway-transit" "$(policy_gateway)"
+  if [[ $with_database -eq 1 ]]; then "$1" "$release-gateway-database" "$(policy_gateway_database)"; fi
+}
+each_role() { # each_role CALLBACK: CALLBACK NAME SA NAMESPACE POLICIES(csv) AUDIENCE TTL MAX_TTL
+  local gateway_policies="$release-gateway-transit"
+  [[ $with_database -eq 1 ]] && gateway_policies+=",$release-gateway-database"
+  "$1" "$release-platform" "$platform_sa" "$release_ns" "$release-platform-read" "$audience" 1200 4800
+  "$1" "$release-workspace" "$platform_sa" "$workspace_ns" "$release-workspace-read" "$audience" 1200 4800
+  "$1" "$release-gateway" "$gateway_sa" "$release_ns" "$gateway_policies" "$gateway_audience" 3600 86400
+}
+
 ensure_policy() { # ensure_policy NAME TEXT
   local name="$1" text="$2" current
   current="$(read_or_missing "$target" "sys/policies/acl/$name" | py get data policy 2>/dev/null || true)"
@@ -509,7 +560,11 @@ ensure_kubernetes_config() {
   current="$(read_or_missing "$target" "auth/$auth_mount/config")"
   if [[ -n "$kube_ca_file" ]]; then
     [[ -f "$kube_ca_file" ]] || die "no file $kube_ca_file"
-    want_ca="$(cat "$kube_ca_file")"
+    # OpenBao keeps the bytes kubernetes_ca_cert=@FILE sends, trailing newline
+    # included, so compare with those (a plain $(cat) drops the newline and
+    # made every run rewrite the config).
+    want_ca="$(cat "$kube_ca_file"; printf x)"
+    want_ca="${want_ca%x}"
   fi
   local fields=("kubernetes_host=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$kube_host")")
   [[ -n "$want_ca" ]] && fields+=("kubernetes_ca_cert=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$want_ca")")
@@ -549,10 +604,17 @@ ensure_transit_key() {
   fi
 }
 
-ensure_database() {
+check_database_flags() {
   [[ "$db_url" == *"{{username}}"* && "$db_url" == *"{{password}}"* ]] || die "--database-connection-url must contain {{username}} and {{password}}"
   [[ "$db_url" =~ ^postgres(ql)?:// ]] || die "--database-connection-url must be a postgresql:// URL"
   [[ "$db_admin_user" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--database-admin-user must be a plain role name"
+}
+db_create_statement() {
+  printf '%s' "CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}' IN ROLE \"$db_group_role\";"
+}
+
+ensure_database() {
+  check_database_flags
   [[ -f "$db_admin_password_file" ]] || die "--database-admin-password-file must name a file"
   ensure_mount secrets "$db_mount" database
   local role="$release-gateway" current
@@ -567,7 +629,8 @@ ensure_database() {
       plugin_name=postgresql-database-plugin allowed_roles="$role" connection_url="$db_url" username="$db_admin_user" password=- >/dev/null
     log "database connection $db_config written"
   fi
-  local create="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}' IN ROLE \"$db_group_role\";"
+  local create
+  create="$(db_create_statement)"
   local create_json
   create_json="$(python3 -c 'import json,sys; print(json.dumps([sys.argv[1]]))' "$create")"
   current="$(read_or_missing "$target" "$db_mount/roles/$role")"
@@ -762,19 +825,71 @@ cmd_configure() {
   fi
   ensure_mount auth "$auth_mount" kubernetes
   ensure_kubernetes_config
-  ensure_policy "$release-platform-read" "$(policy_platform)"
-  ensure_policy "$release-workspace-read" "$(policy_workspace)"
-  ensure_policy "$release-gateway-transit" "$(policy_gateway)"
-  local gateway_policies="$release-gateway-transit"
-  if [[ $with_database -eq 1 ]]; then
-    ensure_database
-    ensure_policy "$release-gateway-database" "$(policy_gateway_database)"
-    gateway_policies+=",$release-gateway-database"
-  fi
-  ensure_role "$release-platform" "$platform_sa" "$release_ns" "$release-platform-read" "$audience" 1200 4800
-  ensure_role "$release-workspace" "$platform_sa" "$workspace_ns" "$release-workspace-read" "$audience" 1200 4800
-  ensure_role "$release-gateway" "$gateway_sa" "$release_ns" "$gateway_policies" "$gateway_audience" 3600 86400
+  [[ $with_database -eq 1 ]] && ensure_database
+  each_policy ensure_policy
+  each_role ensure_role
   log "configured: KV v2 at $kv_mount/, transit key $transit_key, roles $release-platform, $release-workspace, $release-gateway"
+}
+
+# configure-policy -------------------------------------------------------------
+# The policy for a configure token held by someone who must not gain more than
+# configure gives, such as a vendor operator in a customer's OpenBao. Every path
+# that grants access (an ACL policy, a Kubernetes auth role, the Kubernetes auth
+# config, the database connection and role) accepts only the parameters
+# configure sends, each with the exact value it sends for these flags. So the
+# token can repair drift and nothing else: it cannot bind a role to another
+# policy (token_policies with another value, a comma list or a JSON list, and
+# the policies alias are all refused), widen a policy, bind another service
+# account or point Kubernetes auth at another API server. It enables no mount
+# and creates no transit key: the first configure, run with the
+# administrator's token, does. A release that
+# changes one of these values needs this policy regenerated and applied by the
+# OpenBao administrator first. tests/test_openbao_configure_policy_live.py
+# proves it against a real OpenBao.
+
+pin_policy() { # pin_policy NAME TEXT
+  # ensure_policy sends the text with one trailing newline.
+  policy_args+=(--path "sys/policies/acl/$1" read,update --pin policy "$2"$'\n')
+}
+pin_role() { # pin_role NAME SA NAMESPACE POLICIES(csv) AUDIENCE TTL MAX_TTL
+  policy_args+=(--path "auth/$auth_mount/role/$1" read,create,update --pin bound_service_account_names "$2"
+    --pin bound_service_account_namespaces "$3" --pin token_policies "$4" --pin audience "$5"
+    --pin token_ttl "$6" --pin token_max_ttl "$7")
+}
+
+cmd_configure_policy() {
+  [[ -z "$compose_project" ]] || die "configure-policy is for Kubernetes installs; with --compose configure runs with the administrator's token"
+  # Mounts and the transit key are made by the first configure, run with the
+  # administrator's token. This token only reads them: enabling a mount takes
+  # structured options a policy cannot pin, and an empty write to the key path
+  # would create a key configure can never repair.
+  policy_args=(--path sys/mounts read --path sys/auth read --path "$transit_mount/keys/$transit_key" read
+    --path "auth/$auth_mount/config" read,update --pin kubernetes_host "$kube_host")
+  if [[ -n "$kube_ca_file" ]]; then
+    [[ -f "$kube_ca_file" ]] || die "no file $kube_ca_file"
+    # The CLI sends kubernetes_ca_cert=@FILE as the file's exact bytes,
+    # trailing newline included.
+    local ca
+    ca="$(cat "$kube_ca_file"; printf x)"
+    policy_args+=(--pin kubernetes_ca_cert "${ca%x}")
+  fi
+  # The reviewer JWT is a credential and cannot be written into a policy. It
+  # only authenticates OpenBao to the pinned API server, which still decides
+  # every login.
+  if [[ -n "$reviewer_jwt_file" ]]; then policy_args+=(--any token_reviewer_jwt); fi
+  if [[ $with_database -eq 1 ]]; then
+    check_database_flags
+    # The admin password is supplied by the database owner; the pinned URL and
+    # user decide where it is used.
+    policy_args+=(--path "$db_mount/config/$db_config" read,create,update --pin plugin_name postgresql-database-plugin
+      --pin allowed_roles "$release-gateway" --pin connection_url "$db_url" --pin username "$db_admin_user"
+      --any password
+      --path "$db_mount/roles/$release-gateway" read,create,update --pin db_name "$db_config"
+      --pin creation_statements "$(db_create_statement)" --pin default_ttl 1h --pin max_ttl 24h)
+  fi
+  each_policy pin_policy
+  each_role pin_role
+  py policy-json "${policy_args[@]}"
 }
 
 # seed ------------------------------------------------------------------------
@@ -975,6 +1090,7 @@ case "$command" in
   init) cmd_init ;;
   unseal) cmd_unseal ;;
   configure) cmd_configure ;;
+  configure-policy) cmd_configure_policy ;;
   approle) cmd_approle ;;
   seed) cmd_seed ;;
   tls) cmd_tls ;;

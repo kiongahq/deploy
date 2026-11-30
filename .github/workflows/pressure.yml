@@ -31,7 +31,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/workspace.sh
-      - name: Generate trace proxy and model reader keys for this run
+      - name: Generate trace proxy, model reader and blog media keys for this run
         run: |
           key="$(openssl rand -hex 32)"
           hash="$(printf %s "$key" | openssl dgst -sha256 -r | cut -d' ' -f1)"
@@ -39,17 +39,23 @@ jobs:
           reader_secret="$(openssl rand -hex 24)"
           sandbox_token="$(openssl rand -hex 24)"
           postgres_password="$(openssl rand -hex 24)"
+          blog_id="$(openssl rand -hex 24)"
+          blog_secret="$(openssl rand -hex 24)"
           echo "::add-mask::$key"
           echo "::add-mask::$reader_id"
           echo "::add-mask::$reader_secret"
           echo "::add-mask::$sandbox_token"
           echo "::add-mask::$postgres_password"
+          echo "::add-mask::$blog_id"
+          echo "::add-mask::$blog_secret"
           {
             echo "KIONGA_SANDBOX_TOKEN=$sandbox_token"
             # compose.yaml has no PostgreSQL default; local-up.sh generates one.
             echo "POSTGRES_PASSWORD=$postgres_password"
             echo "SERVING_OBJECTSTORE_ACCESS_KEY=$reader_id"
             echo "SERVING_OBJECTSTORE_SECRET_KEY=$reader_secret"
+            echo "BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY=$blog_id"
+            echo "BLOG_MEDIA_OBJECTSTORE_SECRET_KEY=$blog_secret"
             echo "TRACE_PROXY_PROJECT_KEY=$key"
             echo "TRACE_PROXY_KEYS=[{\"key_id\":\"ci\",\"key_sha256\":\"$hash\",\"project\":\"ci\"}]"
           } >>"$GITHUB_ENV"
@@ -64,7 +70,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/workspace.sh
-      - name: Generate trace proxy and model reader keys for this run
+      - name: Generate trace proxy, model reader and blog media keys for this run
         run: |
           key="$(openssl rand -hex 32)"
           hash="$(printf %s "$key" | openssl dgst -sha256 -r | cut -d' ' -f1)"
@@ -72,17 +78,23 @@ jobs:
           reader_secret="$(openssl rand -hex 24)"
           sandbox_token="$(openssl rand -hex 24)"
           postgres_password="$(openssl rand -hex 24)"
+          blog_id="$(openssl rand -hex 24)"
+          blog_secret="$(openssl rand -hex 24)"
           echo "::add-mask::$key"
           echo "::add-mask::$reader_id"
           echo "::add-mask::$reader_secret"
           echo "::add-mask::$sandbox_token"
           echo "::add-mask::$postgres_password"
+          echo "::add-mask::$blog_id"
+          echo "::add-mask::$blog_secret"
           {
             echo "KIONGA_SANDBOX_TOKEN=$sandbox_token"
             # compose.yaml has no PostgreSQL default; local-up.sh generates one.
             echo "POSTGRES_PASSWORD=$postgres_password"
             echo "SERVING_OBJECTSTORE_ACCESS_KEY=$reader_id"
             echo "SERVING_OBJECTSTORE_SECRET_KEY=$reader_secret"
+            echo "BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY=$blog_id"
+            echo "BLOG_MEDIA_OBJECTSTORE_SECRET_KEY=$blog_secret"
             echo "TRACE_PROXY_PROJECT_KEY=$key"
             echo "TRACE_PROXY_KEYS=[{\"key_id\":\"ci\",\"key_sha256\":\"$hash\",\"project\":\"ci\"}]"
           } >>"$GITHUB_ENV"

@@ -8,7 +8,9 @@ duration; the run fails if any step failed. Steps:
   application   a KiongaApplication from a public image answers HTTP 200 at
                 https://<name>.<baseDomain>
   recovery      a deleted application pod is replaced and the host answers again
-  scale-up      load through the ingress raises the application's replica count
+  scale-up      load through the ingress raises an application's replica count
+                (its own application, whose upstream holds each request, so the
+                in-flight count the KEDA HTTP add-on scales on is well above target)
   function      a KiongaFunction scales to zero when idle and wakes on a request
   function-schedule
                 a KiongaFunction with spec.schedules gets its CronJob, a
@@ -63,6 +65,7 @@ import secrets
 import shutil
 import tarfile
 import tempfile
+import threading
 import http.cookiejar
 import json
 import socket
@@ -84,6 +87,17 @@ WEB_IMAGE = "nginxinc/nginx-unprivileged:1.28.0-alpine@sha256:c97ff0bf7cbae36995
 # is a POST, which nginx refuses for a static file.
 HTTP_ECHO = "hashicorp/http-echo:1.0@sha256:fcb75f691c8b0414d670ae570240cbf95502cc18a9ba57e982ecac589760a186"
 BUSYBOX = "busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+# The scale-up step's upstream: GET /?wait=<duration> answers after that long,
+# and WHOAMI_PORT_NUMBER sets the port. The image has no user (root), so the
+# application sets runAsUser. The KEDA HTTP add-on scales on the in-flight
+# request count each interceptor holds at the moment the scaler reads it; a
+# slow answer keeps the load's clients in flight there (Little's law: in-flight
+# = request rate x time held), where nginx's sub-millisecond answer left the
+# count near 1 and the HPA saw nothing to do in some runs.
+LOAD_IMAGE = "traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44"
+LOAD_HOLD_SECONDS = 0.5
+LOAD_CLIENTS = 60
+LOAD_SECONDS = 150
 IRIS_SAMPLE = [[5.1, 3.5, 1.4, 0.2], [6.7, 3.0, 5.2, 2.3]]
 PIPELINE_SUCCESS = {"succeeded", "success", "completed"}
 PIPELINE_FAILURE = {"failed", "error", "cancelled", "canceled"}
@@ -251,6 +265,7 @@ class LoadResult:
     sent: int = 0
     ok: int = 0
     errors: dict[str, int] = field(default_factory=dict)
+    seconds: float = 0.0
 
     def record(self, outcome: str) -> None:
         self.sent += 1
@@ -263,16 +278,22 @@ class LoadResult:
     def success_rate(self) -> float:
         return self.ok / self.sent if self.sent else 0.0
 
+    def summary(self) -> str:
+        rate = self.sent / self.seconds if self.seconds else 0.0
+        return f"{self.ok}/{self.sent} requests OK in {self.seconds:.0f}s ({rate:.0f}/s); errors {self.errors or 'none'}"
+
 
 def drive_load(request: Callable[[], str], concurrency: int, duration: float,
-               clock: Callable[[], float] = time.monotonic) -> LoadResult:
-    """Send requests from `concurrency` workers until `duration` passes."""
+               clock: Callable[[], float] = time.monotonic, stop: Optional[threading.Event] = None) -> LoadResult:
+    """Send requests from `concurrency` workers until `duration` passes or
+    `stop` is set; each worker finishes the request it has in flight."""
     result = LoadResult()
-    deadline = clock() + duration
+    started = clock()
+    deadline = started + duration
 
     def worker() -> list[str]:
         outcomes = []
-        while clock() < deadline:
+        while clock() < deadline and not (stop and stop.is_set()):
             try:
                 outcomes.append(request())
             except Exception as error:  # noqa: BLE001
@@ -283,7 +304,44 @@ def drive_load(request: Callable[[], str], concurrency: int, duration: float,
         for outcomes in pool.map(lambda _: worker(), range(concurrency)):
             for outcome in outcomes:
                 result.record(outcome)
+    result.seconds = clock() - started
     return result
+
+
+def hpa_metric(hpa: Optional[dict]) -> str:
+    """The metric value the HPA last read, as "current/target" per metric
+    (external metrics, which is what KEDA gives it), or "?" before its first read."""
+    if not hpa:
+        return "no HPA"
+    targets = [((m.get("external") or {}).get("target") or {}) for m in (hpa.get("spec") or {}).get("metrics") or []]
+    values = []
+    for index, metric in enumerate((hpa.get("status") or {}).get("currentMetrics") or []):
+        current = (metric.get("external") or {}).get("current") or {}
+        target = targets[index] if index < len(targets) else {}
+        values.append(f"{current.get('averageValue', current.get('value', '?'))}/"
+                      f"{target.get('averageValue', target.get('value', '?'))}")
+    return ",".join(values) or "?"
+
+
+def hpa_summary(hpa: Optional[dict]) -> str:
+    """One line for a failure message: replicas, metric and every condition's reason."""
+    if not hpa:
+        return "no HPA"
+    status = hpa.get("status") or {}
+    parts = [f"{hpa['metadata']['name']}: current={status.get('currentReplicas', '?')} desired={status.get('desiredReplicas', '?')}",
+             f"metric={hpa_metric(hpa)}", f"lastScaleTime={status.get('lastScaleTime', 'never')}"]
+    for item in status.get("conditions") or []:
+        parts.append(f"{item.get('type')}={item.get('status')}({item.get('reason', '')}: {item.get('message', '')[:160]})")
+    return " ".join(parts)
+
+
+def events_for(items: list[dict], names: set[str], limit: int = 20) -> list[str]:
+    """The newest `limit` events about the named objects, oldest first."""
+    picked = [e for e in items if (e.get("involvedObject") or {}).get("name") in names]
+    picked.sort(key=lambda e: e.get("lastTimestamp") or e.get("eventTime") or (e.get("metadata") or {}).get("creationTimestamp") or "")
+    return [f"{e.get('lastTimestamp') or e.get('eventTime') or '?'} {(e.get('involvedObject') or {}).get('kind')}/"
+            f"{(e.get('involvedObject') or {}).get('name')} {e.get('type')} {e.get('reason')}: {(e.get('message') or '')[:200]}"
+            f" (x{e.get('count') or 1})" for e in picked[-limit:]]
 
 
 def hub_identity(token: str) -> str:
@@ -581,6 +639,7 @@ class Settings:
     interceptor_service: str = "keda-add-ons-http-interceptor-proxy"
     interceptor_port: int = 8080
     app: str = "e2e-web"
+    load_app: str = "e2e-load"
     function: str = "e2e-fn"
     scheduled_function: str = "e2e-cron"
     timeout: float = 300
@@ -603,6 +662,16 @@ class Settings:
 def application_manifest(s: Settings) -> dict:
     return {"apiVersion": "kionga.dev/v1alpha1", "kind": "KiongaApplication", "metadata": {"name": s.app, "namespace": s.namespace},
             "spec": {"image": WEB_IMAGE, "port": 8080,
+                     "replicas": {"min": 1, "max": 4}, "scaling": {"metric": "requests", "target": 1}, "healthPath": "/",
+                     "visibility": "public", "resources": {"requests": {"cpu": "20m", "memory": "16Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}}}}
+
+
+def load_app_manifest(s: Settings) -> dict:
+    """The scale-up step's application: the same requests scaling as
+    application_manifest (target 1, 1 to 4 replicas) on an upstream that holds
+    each request for LOAD_HOLD_SECONDS."""
+    return {"apiVersion": "kionga.dev/v1alpha1", "kind": "KiongaApplication", "metadata": {"name": s.load_app, "namespace": s.namespace},
+            "spec": {"image": LOAD_IMAGE, "port": 8080, "env": [{"name": "WHOAMI_PORT_NUMBER", "value": "8080"}], "runAsUser": 65532,
                      "replicas": {"min": 1, "max": 4}, "scaling": {"metric": "requests", "target": 1}, "healthPath": "/",
                      "visibility": "public", "resources": {"requests": {"cpu": "20m", "memory": "16Mi"}, "limits": {"cpu": "200m", "memory": "64Mi"}}}}
 
@@ -703,29 +772,122 @@ class Runner:
         poll(lambda: self.http.request("GET", self.app_url())[0] == 200, 60, what="HTTP 200 after recovery")
         return f"pod {victim} replaced and serving in {time.monotonic() - started:.0f}s"
 
+    def load_url(self) -> str:
+        return f"https://{self.s.load_app}.{self.s.base_domain}/"
+
+    def load_deployment(self) -> Optional[dict]:
+        return owned_by(self.kube.items("deployments"), "KiongaApplication", self.s.load_app)
+
+    def load_chain(self) -> dict[str, Optional[dict]]:
+        """The objects behind the load application, followed by owner: the
+        KiongaApplication owns the HTTPScaledObject and the Deployment, the
+        HTTPScaledObject owns the ScaledObject, which owns the HPA."""
+        def name(obj: Optional[dict], fallback: str) -> str:
+            return ((obj or {}).get("metadata") or {}).get("name") or fallback
+        chain: dict[str, Optional[dict]] = {"KiongaApplication": self.kube.get("kiongaapplication", self.s.load_app)}
+        chain["HTTPScaledObject"] = owned_by(self.kube.items("httpscaledobjects.http.keda.sh"), "KiongaApplication", self.s.load_app)
+        chain["ScaledObject"] = owned_by(self.kube.items("scaledobjects.keda.sh"), "HTTPScaledObject",
+                                         name(chain["HTTPScaledObject"], self.s.load_app))
+        chain["HPA"] = owned_by(self.kube.items("horizontalpodautoscalers"), "ScaledObject", name(chain["ScaledObject"], self.s.load_app))
+        chain["Deployment"] = self.load_deployment()
+        return chain
+
+    def load_hpa(self) -> Optional[dict]:
+        return self.load_chain()["HPA"]
+
+    def scale_diagnostics(self) -> str:
+        """What the scaler, the HPA and the pods said, for a failed scale-up."""
+        try:
+            chain = self.load_chain()
+        except Exception as error:  # noqa: BLE001 - diagnostics never hide the failure
+            return f"diagnostics unavailable ({type(error).__name__}: {str(error)[:200]})"
+        lines = [f"{kind}: {describe(chain[kind])}" for kind in ("KiongaApplication", "HTTPScaledObject", "ScaledObject")]
+        lines.append(f"HPA: {hpa_summary(chain['HPA'])}")
+        lines.append("Deployment: desired=%d ready=%d" % replicas(chain["Deployment"]))
+        names = {((obj or {}).get("metadata") or {}).get("name") for obj in chain.values()} - {None}
+        pods: list[dict] = []
+        try:
+            if chain["Deployment"]:
+                selector = ",".join(f"{k}={v}" for k, v in chain["Deployment"]["spec"]["selector"]["matchLabels"].items())
+                pods = json.loads(self.kube.run("get", "pods", "-l", selector, "-o", "json")).get("items", [])
+                names |= {rs["metadata"]["name"] for rs in self.kube.items("replicasets")
+                          if chain["Deployment"]["metadata"]["name"] in {r.get("name") for r in rs["metadata"].get("ownerReferences") or []}}
+        except Exception as error:  # noqa: BLE001
+            lines.append(f"Pods: unavailable ({type(error).__name__}: {str(error)[:200]})")
+        names |= {pod["metadata"]["name"] for pod in pods}
+        lines.append("Pods: " + ("; ".join(f"{p['metadata']['name']} {(p.get('status') or {}).get('phase', '?')} on "
+                                           f"{(p.get('spec') or {}).get('nodeName', '?')}" for p in pods) or "none"))
+        for title, probe in (("Interceptors", lambda: self.kube.run("get", "pods", "-o", "wide", namespace=self.s.keda_namespace).strip()),
+                             ("Events", lambda: "\n  " + "\n  ".join(events_for(self.kube.items("events"), names)))):
+            try:
+                lines.append(f"{title}: {probe()}")
+            except Exception as error:  # noqa: BLE001
+                lines.append(f"{title}: unavailable ({type(error).__name__}: {str(error)[:200]})")
+        return "\n".join(lines)
+
+    def held_request(self, url: str) -> float:
+        """Seconds one request to url took, when it answered 200."""
+        started = time.monotonic()
+        code = self.http.request("GET", url, timeout=30)[0]
+        took = time.monotonic() - started
+        if code != 200:
+            raise StepFailed(f"{url} answered {code}")
+        return took
+
     def step_scale_up(self) -> str:
-        before, _ = replicas(self.app_deployment())
-        url = self.app_url()
+        """Load through the ingress raises the replica count. The application
+        holds each request for LOAD_HOLD_SECONDS, so LOAD_CLIENTS clients keep about
+        LOAD_CLIENTS x hold / (hold + client overhead) requests in flight at the
+        interceptors (tens, against a target of 1 per replica): every scaler read
+        is far above the HPA's threshold of 2, and the HPA (15 s sync, no
+        scale-up stabilization) acts on its first read after load starts."""
+        self.kube.apply(load_app_manifest(self.s))
+        poll(lambda: is_ready(self.kube.get("kiongaapplication", self.s.load_app)), self.s.timeout, what="the load KiongaApplication Ready",
+             describe_last=lambda _: describe(self.kube.get("kiongaapplication", self.s.load_app)))
+        poll(lambda: self.http.request("GET", self.load_url())[0] == 200, 180, what=f"HTTP 200 from {self.load_url()}")
+        url = f"{self.load_url()}?wait={int(LOAD_HOLD_SECONDS * 1000)}ms"
+        # The whole fix rests on the upstream holding each request; a request
+        # that came back sooner would bring back the near-zero in-flight count.
+        took = self.held_request(url)
+        if took < LOAD_HOLD_SECONDS:
+            raise StepFailed(f"{url} answered in {took:.3f}s, sooner than the {LOAD_HOLD_SECONDS}s hold the scale-up load depends on")
+        before, _ = replicas(self.load_deployment())
         peak = {"replicas": before}
+        timeline: list[str] = []
+        started = time.monotonic()
+        stop = threading.Event()
 
         def request() -> str:
             return str(self.http.request("GET", url, timeout=30)[0])
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            # nginx answers in microseconds, so in-flight requests at the
-            # interceptor stay low; target 1 per replica makes 60 clients enough.
-            load = pool.submit(drive_load, request, 60, 150)
-
-            def scaled() -> bool:
-                peak["replicas"] = max(peak["replicas"], replicas(self.app_deployment())[0])
-                return peak["replicas"] > before
+        def scaled() -> bool:
+            desired, ready = replicas(self.load_deployment())
+            peak["replicas"] = max(peak["replicas"], desired)
             try:
-                poll(scaled, 160, 5, what=f"more than {before} replicas under load")
+                metric = hpa_metric(self.load_hpa())
+            except Exception as error:  # noqa: BLE001 - an observation, not a failure
+                metric = type(error).__name__
+            elapsed = time.monotonic() - started
+            timeline.append(f"{elapsed:.0f}s desired={desired} ready={ready} metric={metric}")
+            if peak["replicas"] > before and "at" not in peak:
+                peak["at"] = elapsed
+            return peak["replicas"] > before
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            load = pool.submit(drive_load, request, LOAD_CLIENTS, LOAD_SECONDS, stop=stop)
+            failure: Optional[StepFailed] = None
+            try:
+                poll(scaled, LOAD_SECONDS + 10, 5, what=f"more than {before} replicas under load")
+            except StepFailed as error:
+                failure = error
             finally:
+                stop.set()
                 result = load.result()
+        if failure:
+            raise StepFailed(f"{failure}\nload: {result.summary()}\ntimeline: {'; '.join(timeline)}\n{self.scale_diagnostics()}")
         if result.success_rate < 0.95:
-            raise StepFailed(f"only {result.ok}/{result.sent} requests succeeded under load: {result.errors}")
-        return f"replicas {before} -> {peak['replicas']}; {result.ok}/{result.sent} requests OK"
+            raise StepFailed(f"only {result.summary()}\n{self.scale_diagnostics()}")
+        return f"replicas {before} -> {peak['replicas']} after {peak['at']:.0f}s of load; {result.summary()}"
 
     def function_deployment(self) -> Optional[dict]:
         return owned_by(self.kube.items("deployments"), "KiongaFunction", self.s.function)
@@ -1214,7 +1376,7 @@ class Runner:
 
 STEPS = ["application", "recovery", "scale-up", "function", "function-schedule", "agent", "model", "pipeline"]
 SECRET_STEPS = ["secrets", "secret-rotation", "workload-secret", "transit", "rewrap", "openbao-snapshot"]
-DEPENDS = {"recovery": "application", "scale-up": "application", "rewrap": "transit"}
+DEPENDS = {"recovery": "application", "rewrap": "transit"}
 
 
 def run_steps(runner: Runner, selected: list[str]) -> list[dict]:

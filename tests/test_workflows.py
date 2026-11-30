@@ -46,3 +46,19 @@ def test_the_gateway_transit_keyring_stays_off_outside_the_chart():
     for name in names:
         text = (ROOT / name).read_text()
         assert "KIONGA_KEY_PROVIDER" not in text and "OPENBAO_TRANSIT_KEY" not in text, name
+
+
+def test_the_configure_policy_lane_runs_against_the_pinned_openbao_and_cannot_skip():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    job = workflow["jobs"]["openbao-configure-policy"]
+    pins = dict(line.split("=", 1) for line in (ROOT / "helm/prerequisites/versions.env").read_text().splitlines()
+                if line and not line.startswith("#"))
+    assert job["env"]["OPENBAO_CLI_VERSION"] == pins["OPENBAO_VERSION"]
+    assert re.fullmatch(r"[0-9a-f]{64}", job["env"]["OPENBAO_CLI_SHA256"])
+    runs = "\n".join(step.get("run", "") for step in job["steps"])
+    assert "sha256sum -c" in runs and "tests/test_openbao_configure_policy_live.py" in runs
+    live = next(step for step in job["steps"] if "test_openbao_configure_policy_live" in step.get("run", ""))
+    assert live["env"]["KIONGA_REQUIRE_BAO"] == "1" and live["env"]["KIONGA_TEST_POSTGRES"]
+    for step in job["steps"]:
+        if "uses" in step:
+            assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", step["uses"]), step["uses"]

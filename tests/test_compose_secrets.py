@@ -230,7 +230,8 @@ def test_the_health_check_passes_only_when_every_file_has_content(tmp_path):
 def run_preflight(env, shell="sh"):
     # The keys tests/conftest.py provides for rendering; the preflight requires them too.
     clean = {"PATH": os.environ["PATH"], **{name: os.environ[name] for name in (
-        "TRACE_PROXY_PROJECT_KEY", "TRACE_PROXY_KEYS", "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY")}}
+        "TRACE_PROXY_PROJECT_KEY", "TRACE_PROXY_KEYS", "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY",
+        "BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY", "BLOG_MEDIA_OBJECTSTORE_SECRET_KEY")}}
     return subprocess.run([shell, str(PREFLIGHT)], capture_output=True, text=True, env={**clean, **env})
 
 
@@ -464,7 +465,8 @@ def public_up(tmp_path, env, status="openbao initialized=true sealed=false", app
     (tmp_path / "scripts/openbao-bootstrap.sh").write_text(
         f'echo "bootstrap $* compose=$KIONGA_COMPOSE" >>"{tmp_path}/calls"\n[ "$1" = status ] && echo "{status}"\nexit 0\n')
     keys = {name: os.environ[name] for name in ("TRACE_PROXY_PROJECT_KEY", "TRACE_PROXY_KEYS",
-                                                "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY")}
+                                                "SERVING_OBJECTSTORE_ACCESS_KEY", "SERVING_OBJECTSTORE_SECRET_KEY",
+                                                "BLOG_MEDIA_OBJECTSTORE_ACCESS_KEY", "BLOG_MEDIA_OBJECTSTORE_SECRET_KEY")}
     (tmp_path / ".env").write_text("".join(f"{k}='{v}'\n" for k, v in {**env, **keys}.items()))
     if approle:
         (tmp_path / ".local-state/openbao/approle").mkdir(parents=True)
