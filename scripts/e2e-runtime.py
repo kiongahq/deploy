@@ -25,6 +25,18 @@ OpenBao secret steps (SECRET_STEPS, run with --steps and --openbao-key-file):
                    gateway pods
   workload-secret  an application loads a workload Secret that External Secrets
                    created from OpenBao (labelled kionga.dev/workload-secret)
+  transit          stores a Hugging Face and a GitHub token through the gateway
+                   API with the static key (kind/ci/fake-hubs.py stands in for
+                   both providers), turns on secretStore.openbao.transit with
+                   helm upgrade, then checks the gateway's keyring log line and
+                   that both tokens still open (the static key stays a read key)
+  rewrap           the chart's credentialRewrap Job: dry run, apply, report
+                   (job folder copied out with kubectl cp), a dry run with
+                   nothing left to convert, restore, and apply again; the
+                   tokens open through the API after each change. Then off
+  openbao-snapshot openbao-bootstrap.sh snapshot, a KV marker written after it,
+                   restore --confirm-restore: the marker is gone, every
+                   ExternalSecret syncs again and the tokens still open
 
 The objects are created through the Kubernetes API (the operator contract),
 except the pipeline, which goes through the gateway API. Pure helpers (status
@@ -36,8 +48,17 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import csv
+import datetime
+import gzip
 import hashlib
+import io
 import os
+import re
+import secrets
+import shutil
+import tarfile
+import tempfile
 import http.cookiejar
 import json
 import socket
@@ -62,7 +83,23 @@ PIPELINE_FAILURE = {"failed", "error", "cancelled", "canceled"}
 PLATFORM_SECRETS = {"kionga-system": ["kionga-gateway", "kionga-features", "kionga-storage", "kionga-tracing"],
                     "kionga-workloads": ["kionga-model-storage"]}
 WORKLOAD_SECRET_LABEL = "kionga.dev/workload-secret"
-BOOTSTRAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "openbao-bootstrap.sh")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BOOTSTRAP = os.path.join(ROOT, "scripts", "openbao-bootstrap.sh")
+TRANSIT_VALUES = os.path.join(ROOT, "kind", "ci", "transit-values.yaml")
+FAKE_HUBS_SOURCE = os.path.join(ROOT, "kind", "ci", "fake-hubs.py")
+# The stand-in for huggingface.co and api.github.com (kind/ci/fake-hubs.py).
+FAKE_HUBS = "kionga-fake-hubs"
+FAKE_HUB_HOSTS = ("huggingface.co", "api.github.com")
+FAKE_HUB_PORT = 8443
+# Startup lines of the gateway's keyring (kiongahq/platform go/cmd/gateway logKeyring).
+KEYRING_STATIC_LOG = "credential keyring: static KIONGA_CREDENTIAL_KEY"
+KEYRING_TRANSIT_LOG = ("credential keyring: OpenBao transit seals new credentials; KIONGA_CREDENTIAL_KEY is present "
+                       "for records not yet rewrapped")
+REWRAP_MOUNT = "/var/lib/kionga/credential-rewrap"
+REWRAP_FILES = ("progress.log", "report.md", "before_after.csv", "snapshot.jsonl", "applied.jsonl")
+# Files that hold ciphertext: the gateway writes them mode 0600.
+REWRAP_PRIVATE = ("snapshot.jsonl", "applied.jsonl")
+SNAPSHOT_MARKER = "workloads/e2e-snapshot-marker"
 
 
 # Pure helpers -------------------------------------------------------------------
@@ -242,6 +279,214 @@ def drive_load(request: Callable[[], str], concurrency: int, duration: float,
     return result
 
 
+def hub_identity(token: str) -> str:
+    """The account name kind/ci/fake-hubs.py gives a token (sha256 prefix)."""
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def corefile_with_rewrites(corefile: str, hosts: tuple[str, ...], target: str) -> str:
+    """The CoreDNS Corefile with each host answered by target (a Service FQDN
+    ending in a dot). The answer name is rewritten back, so resolvers that
+    compare it with the question accept it. Unchanged when already present."""
+    marker = "# kionga-e2e fake hubs"
+    if marker in corefile:
+        return corefile
+    lines = corefile.splitlines()
+    start = next((i for i, line in enumerate(lines) if re.match(r"^\.:53\s*\{\s*$", line.strip())), None)
+    if start is None:
+        raise ValueError("the Corefile has no .:53 server block")
+    def quote(name: str) -> str:
+        return name.replace(".", "\\.")
+    block = [f"    {marker}"]
+    for host in hosts:
+        block += ["    rewrite stop {",
+                  f"        name regex ^{quote(host)}\\.$ {target}",
+                  f"        answer name ^{quote(target)}$ {host}.",
+                  "    }"]
+    return "\n".join(lines[:start + 1] + block + lines[start + 1:]) + ("\n" if corefile.endswith("\n") else "")
+
+
+def fake_hub_manifests(namespace: str, image: str, source: str) -> list[dict]:
+    """Certificate, ConfigMap, Deployment and Service of the fake providers."""
+    labels = {"app.kubernetes.io/name": FAKE_HUBS}
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    return [
+        {"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "metadata": {"name": FAKE_HUBS, "namespace": namespace},
+         "spec": {"secretName": f"{FAKE_HUBS}-tls", "dnsNames": list(FAKE_HUB_HOSTS),
+                  "issuerRef": {"kind": "ClusterIssuer", "name": "kionga-e2e-ca", "group": "cert-manager.io"}}},
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": FAKE_HUBS, "namespace": namespace},
+         "data": {"fake-hubs.py": source}},
+        {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": FAKE_HUBS, "namespace": namespace, "labels": labels},
+         "spec": {"replicas": 1, "selector": {"matchLabels": labels},
+                  "template": {"metadata": {"labels": labels, "annotations": {"kionga.dev/source-sha256": digest}},
+                               "spec": {"automountServiceAccountToken": False,
+                                        "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532,
+                                                            "seccompProfile": {"type": "RuntimeDefault"}},
+                                        "containers": [{
+                                            "name": "fake-hubs", "image": image, "imagePullPolicy": "IfNotPresent",
+                                            "command": ["python3", "/app/fake-hubs.py", "--port", str(FAKE_HUB_PORT),
+                                                        "--cert", "/tls/tls.crt", "--key", "/tls/tls.key"],
+                                            "env": [{"name": "PYTHONDONTWRITEBYTECODE", "value": "1"}],
+                                            "ports": [{"containerPort": FAKE_HUB_PORT}],
+                                            "readinessProbe": {"tcpSocket": {"port": FAKE_HUB_PORT}, "periodSeconds": 2},
+                                            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                                "capabilities": {"drop": ["ALL"]}},
+                                            "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "128Mi"}},
+                                            "volumeMounts": [{"name": "app", "mountPath": "/app", "readOnly": True},
+                                                             {"name": "tls", "mountPath": "/tls", "readOnly": True}]}],
+                                        "volumes": [{"name": "app", "configMap": {"name": FAKE_HUBS}},
+                                                    {"name": "tls", "secret": {"secretName": f"{FAKE_HUBS}-tls"}}]}}}},
+        {"apiVersion": "v1", "kind": "Service", "metadata": {"name": FAKE_HUBS, "namespace": namespace, "labels": labels},
+         "spec": {"selector": labels, "ports": [{"name": "https", "port": 443, "targetPort": FAKE_HUB_PORT}]}},
+    ]
+
+
+def ready_pods(items: list[dict]) -> list[str]:
+    """Names of Running, Ready pods that are not being deleted."""
+    return [p["metadata"]["name"] for p in items
+            if (p.get("status") or {}).get("phase") == "Running" and not p["metadata"].get("deletionTimestamp")
+            and condition(p, "Ready") == "True"]
+
+
+def container_env(deployment: Optional[dict], container: str = "gateway") -> dict[str, str]:
+    """Literal environment values of one container (valueFrom entries left out)."""
+    for item in (((deployment or {}).get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") or []:
+        if item.get("name") == container:
+            return {e["name"]: e["value"] for e in item.get("env") or [] if "value" in e}
+    return {}
+
+
+def helm_upgrade_argv(s: "Settings", layers: list[str], override_file: Optional[str] = None) -> list[str]:
+    """helm upgrade with the install's values, then each layer, then one override."""
+    argv = ["helm", "upgrade", s.release, s.helm_chart, "--kube-context", s.context, "--namespace", s.control_namespace]
+    for values in [*s.helm_values, *layers, *([override_file] if override_file else [])]:
+        argv += ["-f", values]
+    for item in s.helm_set_files:
+        argv += ["--set-file", item]
+    return argv + ["--timeout", "10m"]
+
+
+def all_ready(deployment: Optional[dict]) -> bool:
+    """Every wanted replica (at least one) is Ready."""
+    desired, ready = replicas(deployment)
+    return desired >= 1 and ready >= desired
+
+
+def job_outcome(job: Optional[dict]) -> Optional[str]:
+    """Complete or Failed once a Job has finished, else None."""
+    for kind in ("Failed", "Complete"):
+        if condition(job, kind) == "True":
+            return kind
+    return None
+
+
+REWRAP_SUMMARY = re.compile(r"credential rewrap: (\d+) records, (\d+) to convert, counts map\[([^\]]*)\]")
+REWRAP_RESTORE = re.compile(r"credential rewrap restore: (\d+) rows restored, (\d+) skipped")
+
+
+def parse_rewrap_summary(log: str) -> dict:
+    """The last summary line of `gateway rewrap`: records, targets and the
+    per-status counts (a Go map printed with %v)."""
+    found = REWRAP_SUMMARY.findall(log)
+    if not found:
+        raise StepFailed(f"no rewrap summary line in the log: {log[-600:]}")
+    total, targets, counts = found[-1]
+    parsed = {}
+    for item in counts.split():
+        name, _, number = item.rpartition(":")
+        parsed[name] = int(number)
+    return {"total": int(total), "targets": int(targets), "counts": parsed}
+
+
+def parse_rewrap_restore(log: str) -> tuple[int, int]:
+    found = REWRAP_RESTORE.findall(log)
+    if not found:
+        raise StepFailed(f"no restore summary line in the log: {log[-600:]}")
+    return int(found[-1][0]), int(found[-1][1])
+
+
+def rewrap_mismatch(summary: dict, total: int, targets: int, counts: dict) -> str:
+    """Empty when the summary is exactly what was expected, else why not."""
+    want = {"total": total, "targets": targets, "counts": counts}
+    return "" if summary == want else f"expected {want}, got {summary}"
+
+
+def ls_modes(log: str) -> dict[str, str]:
+    """{file: mode} from the `ls -ln` the report Job prints between its
+    "== <job dir>" and "== report.md" lines."""
+    modes: dict[str, str] = {}
+    inside = False
+    for line in log.splitlines():
+        if line.startswith("== /"):
+            inside = True
+            continue
+        if line.startswith("== "):
+            inside = False
+            continue
+        parts = line.split()
+        if inside and len(parts) >= 9 and re.match(r"^[-dl][rwxsStT-]{9}$", parts[0]):
+            modes[parts[-1]] = parts[0]
+    return modes
+
+
+def check_rewrap_folder(folder: str, records: int, plaintexts: list[str]) -> str:
+    """The copied job folder of an applied run: every file, the report verdict,
+    one CSV row per record from static to OpenBao transit, the snapshot and the
+    applied log with one line per record, and no plaintext token anywhere."""
+    missing = [name for name in REWRAP_FILES if not os.path.isfile(os.path.join(folder, name))]
+    if missing:
+        raise StepFailed(f"the job folder lacks {', '.join(missing)}")
+    contents = {}
+    for name in os.listdir(folder):
+        with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
+            contents[name] = handle.read()
+    leaked = [name for name, text in contents.items() if any(token in text for token in plaintexts)]
+    if leaked:
+        raise StepFailed(f"a plaintext token is in {', '.join(sorted(leaked))}")
+    report = contents["report.md"]
+    if "- Mode: apply" not in report or f"Worked: all {records} records" not in report:
+        raise StepFailed(f"report.md does not say the apply worked for {records} records: {report[:400]}")
+    rows = list(csv.DictReader(io.StringIO(contents["before_after.csv"])))
+    bad = [r for r in rows if r.get("status") != "converted" or r.get("before_format") != "static"
+           or not str(r.get("after_format", "")).startswith("openbao:v")]
+    if len(rows) != records or bad:
+        raise StepFailed(f"before_after.csv has {len(rows)} rows, {len(bad)} not static -> openbao:vN converted: {bad[:3]}")
+    for name in REWRAP_PRIVATE:
+        lines = [line for line in contents[name].splitlines() if line.strip()]
+        if len(lines) != records:
+            raise StepFailed(f"{name} has {len(lines)} lines, expected {records}")
+    return f"{len(contents)} files, {len(rows)} rows static -> {sorted({r['after_format'] for r in rows})}"
+
+
+def check_snapshot_file(path: str) -> str:
+    """A snapshot openbao-bootstrap.sh wrote: mode 600, non-empty, a complete
+    gzip archive holding OpenBao's Raft snapshot files."""
+    info = os.stat(path)
+    if info.st_mode & 0o777 != 0o600:
+        raise StepFailed(f"{path} has mode {oct(info.st_mode & 0o777)}, expected 0o600")
+    if info.st_size == 0:
+        raise StepFailed(f"{path} is empty")
+    with open(path, "rb") as handle:
+        if handle.read(2) != b"\x1f\x8b":
+            raise StepFailed(f"{path} is not gzip")
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            names = set(archive.getnames())
+    except (tarfile.TarError, OSError, EOFError, gzip.BadGzipFile) as error:
+        raise StepFailed(f"{path} is not a complete gzip archive: {error}") from error
+    if not {"meta.json", "state.bin"} <= names:
+        raise StepFailed(f"{path} holds {sorted(names)}, not a Raft snapshot (meta.json, state.bin)")
+    return f"{info.st_size} bytes, mode 600, {sorted(names)}"
+
+
+def refreshed_since(external: dict, since: datetime.datetime) -> bool:
+    """True when an ExternalSecret is Ready and last synced at or after since."""
+    stamp = (external.get("status") or {}).get("refreshTime")
+    if not stamp or not is_ready(external):
+        return False
+    return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")) >= since
+
+
 # Cluster and HTTP access ---------------------------------------------------------
 
 class Kube:
@@ -334,6 +579,16 @@ class Settings:
     openbao_key_file: str = ""
     refresh_seconds: float = 10
     reloader_namespace: str = "reloader"
+    # The install's helm upgrade, for the transit and rewrap steps.
+    release: str = "kionga"
+    helm_chart: str = ""
+    helm_values: list[str] = field(default_factory=list)
+    helm_set_files: list[str] = field(default_factory=list)
+    transit_values: str = TRANSIT_VALUES
+    fake_hub_image: str = ""
+    fake_hub_namespace: str = "kionga-data"
+    openbao_namespace: str = "openbao"
+    work_dir: str = ""
 
 
 def application_manifest(s: Settings) -> dict:
@@ -367,6 +622,10 @@ def function_manifest(s: Settings) -> dict:
 class Runner:
     def __init__(self, s: Settings, kube: Kube, http_client: Http):
         self.s, self.kube, self.http = s, kube, http_client
+        # Tokens the transit step stored through the gateway, by provider.
+        self.credentials: dict[str, str] = {}
+        # Values files every later helm upgrade keeps (transit once it is on).
+        self.helm_layers: list[str] = []
 
     def app_url(self) -> str:
         return f"https://{self.s.app}.{self.s.base_domain}/"
@@ -500,12 +759,17 @@ class Runner:
         with self.kube.port_forward(f"pod/{pods[0]['metadata']['name']}", 8080, self.s.control_namespace) as port:
             return self._pipeline(f"http://127.0.0.1:{port}", Http(None))
 
-    def _pipeline(self, base: str, client: "Http") -> str:
+    def _login(self, base: str, client: "Http") -> dict:
+        """Sign in with the local account; returns the Origin header every call needs."""
         origin = {"Origin": self.s.gateway_url.rstrip("/")}
         code, body = client.request("POST", f"{base}/auth/local/login", form={"username": self.s.local_user, "password": self.s.local_password},
                                     headers=origin)
         if code >= 400 or not any(c for c in client.jar):
             raise StepFailed(f"local sign-in failed ({code}): {body[:200]}")
+        return origin
+
+    def _pipeline(self, base: str, client: "Http") -> str:
+        origin = self._login(base, client)
 
         def api(method: str, path: str, payload: Any = None) -> dict:
             code, text = client.request(method, f"{base}{path}", body=payload, headers=origin)
@@ -601,10 +865,293 @@ class Runner:
             raise StepFailed("the application's E2E_TOKEN does not match the Secret from OpenBao")
         return f"application {app} loaded E2E_TOKEN from Secret {name} (OpenBao {path})"
 
+    # Credential key in OpenBao transit, rewrap, snapshot ----------------------
+
+    def work_dir(self) -> str:
+        return self.s.work_dir or tempfile.gettempdir()
+
+    def helm_upgrade(self, overrides: Optional[dict] = None, layers: Optional[list[str]] = None) -> None:
+        """helm upgrade of the install with the kept layers (or `layers`) and
+        optional override values. Without overrides, credentialRewrap is off."""
+        if not self.s.helm_chart or not self.s.helm_values:
+            raise StepFailed("needs --helm-chart and --helm-values (the install's values)")
+        override_file = None
+        try:
+            if overrides:
+                handle, override_file = tempfile.mkstemp(prefix="e2e-values-", suffix=".yaml", dir=self.work_dir())
+                with os.fdopen(handle, "w") as out:
+                    json.dump(overrides, out)  # JSON is YAML
+            argv = helm_upgrade_argv(self.s, self.helm_layers if layers is None else layers, override_file)
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+            if result.returncode != 0:
+                raise StepFailed(f"helm upgrade failed: {result.stderr.strip()[-800:]}")
+        finally:
+            if override_file:
+                os.remove(override_file)
+
+    def gateway_pods(self) -> list[str]:
+        return ready_pods(json.loads(self.kube.run("get", "pods", "-l", "app.kubernetes.io/component=gateway", "-o", "json",
+                                                   namespace=self.s.control_namespace))["items"])
+
+    @contextmanager
+    def gateway_api(self) -> Iterator[Callable[..., tuple[int, Any]]]:
+        """A signed-in session on one Ready gateway pod (local sessions live in
+        one replica's memory). Yields call(method, path, payload) -> (status, JSON)."""
+        pods = self.gateway_pods()
+        if not pods:
+            raise StepFailed("no Ready gateway pod")
+        with self.kube.port_forward(f"pod/{pods[0]}", 8080, self.s.control_namespace) as port:
+            base, client = f"http://127.0.0.1:{port}", Http(None)
+            origin = self._login(base, client)
+
+            def call(method: str, path: str, payload: Any = None) -> tuple[int, Any]:
+                code, text = client.request(method, f"{base}{path}", body=payload, headers=origin, timeout=60)
+                try:
+                    return code, json.loads(text) if text else {}
+                except ValueError:
+                    return code, {"body": text[:300]}
+            yield call
+
+    def ensure_fake_hubs(self) -> None:
+        """The fake providers in kionga-data, their certificate from the lane's
+        CA (which the gateway trusts through trustedCA) and CoreDNS answering
+        huggingface.co and api.github.com with their Service."""
+        if not self.s.fake_hub_image:
+            raise StepFailed("needs --fake-hub-image (an image with python3)")
+        ns = self.s.fake_hub_namespace
+        with open(FAKE_HUBS_SOURCE) as handle:
+            source = handle.read()
+        for manifest in fake_hub_manifests(ns, self.s.fake_hub_image, source):
+            self.kube.apply(manifest)
+        poll(lambda: is_ready(self.kube.get("certificate", FAKE_HUBS, namespace=ns)), 120, 3, what="the fake hubs certificate",
+             describe_last=lambda _: describe(self.kube.get("certificate", FAKE_HUBS, namespace=ns)))
+        poll(lambda: all_ready(self.kube.get("deployment", FAKE_HUBS, namespace=ns)), 180, 3, what="the fake hubs Deployment",
+             describe_last=lambda _: str(replicas(self.kube.get("deployment", FAKE_HUBS, namespace=ns))))
+        coredns = self.kube.get("configmap", "coredns", namespace="kube-system")
+        corefile = coredns["data"]["Corefile"]
+        patched = corefile_with_rewrites(corefile, FAKE_HUB_HOSTS, f"{FAKE_HUBS}.{ns}.svc.cluster.local.")
+        if patched != corefile:
+            self.kube.run("patch", "configmap", "coredns", "--type=merge", "-p", json.dumps({"data": {"Corefile": patched}}),
+                          namespace="kube-system")
+            self.kube.run("rollout", "restart", "deployment/coredns", namespace="kube-system")
+            self.kube.run("rollout", "status", "deployment/coredns", "--timeout=110s", namespace="kube-system")
+
+    def gateway_logs_contain(self, text: str) -> int:
+        """Every Ready gateway pod logged text; returns how many pods."""
+        pods = self.gateway_pods()
+        if not pods:
+            raise StepFailed("no Ready gateway pod")
+        missing = [pod for pod in pods if text not in self.kube.run("logs", pod, "--all-containers=true", namespace=self.s.control_namespace)]
+        if missing:
+            raise StepFailed(f"gateway pods {', '.join(missing)} did not log {text!r}")
+        return len(pods)
+
+    def store_credentials(self, call: Callable[..., tuple[int, Any]]) -> None:
+        """A fake Hugging Face and GitHub token stored through the gateway API;
+        the gateway checks each with the (fake) provider before sealing it."""
+        tokens = {"huggingface": "hf_e2e" + secrets.token_hex(16), "github": "ghp_e2e" + secrets.token_hex(16)}
+        for provider, token in tokens.items():
+            path = f"/api/v1/settings/{provider}"
+            # CoreDNS may take a moment to serve the rewrite after its restart.
+            code, body = poll(lambda: (lambda r: r if r[0] == 200 else None)(call("PUT", path, {"token": token})), 90, 5,
+                              what=f"PUT {path} to store a token")
+            if not body.get("connected") or body.get("username") != f"e2e-{hub_identity(token)}":
+                raise StepFailed(f"PUT {path} answered {json.dumps(body)[:300]}")
+        self.credentials = tokens
+
+    def credentials_open(self, call: Callable[..., tuple[int, Any]]) -> str:
+        """Both stored tokens open: each list call reaches the fake provider
+        with the very token stored (the fake names results after its hash)."""
+        hf, gh = hub_identity(self.credentials["huggingface"]), hub_identity(self.credentials["github"])
+        code, body = call("GET", "/api/v1/models/huggingface?search=e2e")
+        if code != 200 or [m.get("id") for m in body.get("items") or []] != [f"e2e/{hf}"]:
+            raise StepFailed(f"the Hugging Face token did not open: {code} {json.dumps(body)[:300]}")
+        code, body = call("GET", "/api/v1/settings/github/repositories")
+        if code != 200 or [r.get("full_name") for r in body.get("items") or []] != [f"e2e/{gh}"]:
+            raise StepFailed(f"the GitHub token did not open: {code} {json.dumps(body)[:300]}")
+        return "Hugging Face and GitHub tokens open"
+
+    def step_transit(self) -> str:
+        ns = self.s.control_namespace
+        deployment = self.kube.get("deployment", "kionga-gateway", namespace=ns)
+        if container_env(deployment).get("KIONGA_KEY_PROVIDER"):
+            raise StepFailed("transit is already on: the credentials must be stored with the static key first")
+        self.ensure_fake_hubs()
+        static_pods = self.gateway_logs_contain(KEYRING_STATIC_LOG)
+        with self.gateway_api() as call:
+            self.store_credentials(call)
+            self.credentials_open(call)
+        before = deployment["spec"]["template"]
+        started = time.monotonic()
+        self.helm_upgrade(layers=[self.s.transit_values])
+        self.helm_layers = [self.s.transit_values]
+        poll(lambda: rolled_out(self.kube.get("deployment", "kionga-gateway", namespace=ns), before), self.s.timeout, 5,
+             what="the gateway to roll onto transit",
+             describe_last=lambda _: str(replicas(self.kube.get("deployment", "kionga-gateway", namespace=ns))))
+        env = container_env(self.kube.get("deployment", "kionga-gateway", namespace=ns))
+        if env.get("KIONGA_KEY_PROVIDER") != "openbao" or not env.get("OPENBAO_ADDR", "").startswith("https://"):
+            raise StepFailed(f"the gateway does not use OpenBao transit: {sorted(k for k in env if 'OPENBAO' in k or 'KEY' in k)}")
+        transit_pods = self.gateway_logs_contain(KEYRING_TRANSIT_LOG)
+        with self.gateway_api() as call:
+            opened = poll(lambda: self.credentials_open(call), 60, 5, what="the stored tokens to open after the switch")
+        return (f"2 tokens stored with the static key ({static_pods} pods logged it); transit on in {time.monotonic() - started:.0f}s, "
+                f"{transit_pods} pods logged {KEYRING_TRANSIT_LOG[:52]!r}; {opened}")
+
+    def rewrap_job(self, mode: str, job_dir: str, reader: Optional[dict] = None) -> tuple[str, str]:
+        """helm upgrade with credentialRewrap in mode for job_dir; waits for the
+        Job to finish and returns (Job name, log). The report mode returns once
+        the pod holds (reader.holdSeconds) instead."""
+        values: dict = {"enabled": True, "mode": mode, "jobDir": job_dir}
+        if reader:
+            values["reader"] = reader
+        self.helm_upgrade({"credentialRewrap": values})
+        ns = self.s.control_namespace
+        selector = f"kionga.dev/rewrap-mode={mode},kionga.dev/rewrap-job-dir={job_dir}"
+        name = poll(lambda: [j["metadata"]["name"] for j in json.loads(self.kube.run("get", "jobs", "-l", selector, "-o", "json",
+                                                                                     namespace=ns))["items"]], 60, 2,
+                    what=f"the {mode} Job for {job_dir}")[0]
+
+        def log() -> str:
+            return self.kube.run("logs", f"job/{name}", "--all-containers=true", namespace=ns)
+
+        def finished() -> Optional[str]:
+            outcome = job_outcome(self.kube.get("job", name, namespace=ns))
+            if outcome or mode != "report":
+                return outcome
+            try:
+                return "Holding" if "== holding for" in log() else None
+            except RuntimeError:
+                return None  # the container has not started yet
+        outcome = poll(finished, self.s.timeout, 3, what=f"Job {name}", describe_last=lambda _: describe(self.kube.get("job", name, namespace=ns)))
+        text = log()
+        if outcome == "Failed":
+            raise StepFailed(f"Job {name} failed: {text[-1200:]}")
+        return name, text
+
+    def expect_rewrap(self, mode: str, job_dir: str, targets: int, status: str) -> dict:
+        records = len(self.credentials)
+        _, text = self.rewrap_job(mode, job_dir)
+        summary = parse_rewrap_summary(text)
+        counts = {status: targets} if targets else {}
+        if records - targets:
+            counts["current"] = records - targets
+        problem = rewrap_mismatch(summary, records, targets, counts)
+        if problem:
+            raise StepFailed(f"{mode} {job_dir}: {problem}")
+        return summary
+
+    def step_rewrap(self) -> str:
+        if not self.credentials or self.s.transit_values not in self.helm_layers:
+            raise StepFailed("needs the transit step: stored credentials and transit on")
+        n, ns, lines = len(self.credentials), self.s.control_namespace, []
+        self.expect_rewrap("dry-run", "e2e-plan", n, "would-convert")
+        lines.append(f"dry run: {n} to convert")
+        self.expect_rewrap("apply", "e2e-apply", n, "converted")
+        lines.append(f"apply: {n} converted")
+        pod_name, text = self.rewrap_job("report", "e2e-apply", reader={"holdSeconds": 300})
+        modes = ls_modes(text)
+        wrong = {f: modes.get(f) for f in REWRAP_PRIVATE if modes.get(f) != "-rw-------"}
+        if set(REWRAP_FILES) - set(modes) or wrong:
+            raise StepFailed(f"the job folder listing is {modes}; files with ciphertext must be -rw-------: {wrong}")
+        pod = poll(lambda: ready_pods(json.loads(self.kube.run("get", "pods", "-l", f"job-name={pod_name}", "-o", "json", namespace=ns))["items"]),
+                   60, 2, what=f"the {pod_name} pod")[0]
+        copy_root = tempfile.mkdtemp(prefix="rewrap-", dir=self.work_dir())
+        try:
+            folder = os.path.join(copy_root, "e2e-apply")
+            self.kube.run("cp", f"{pod}:{REWRAP_MOUNT}/e2e-apply", folder, namespace=ns)
+            lines.append("report: " + check_rewrap_folder(folder, n, list(self.credentials.values())))
+        finally:
+            shutil.rmtree(copy_root, ignore_errors=True)
+        with self.gateway_api() as call:
+            self.credentials_open(call)
+        self.expect_rewrap("dry-run", "e2e-verify", 0, "would-convert")
+        lines.append(f"second dry run: 0 to convert, {n} current")
+        _, text = self.rewrap_job("restore", "e2e-apply")
+        restored = parse_rewrap_restore(text)
+        if restored != (n, 0):
+            raise StepFailed(f"restore put back {restored[0]} rows and skipped {restored[1]}, expected {n} and 0")
+        self.expect_rewrap("dry-run", "e2e-restored", n, "would-convert")
+        with self.gateway_api() as call:
+            self.credentials_open(call)
+        lines.append(f"restore: {n} rows back to static, still open")
+        self.expect_rewrap("apply", "e2e-reapply", n, "converted")
+        with self.gateway_api() as call:
+            self.credentials_open(call)
+        self.helm_upgrade()
+        poll(lambda: not json.loads(self.kube.run("get", "jobs", "-l", "kionga.dev/rewrap-mode", "-o", "json", namespace=ns))["items"], 120, 3,
+             what="the rewrap Jobs to go when credentialRewrap is off")
+        if not self.kube.get("persistentvolumeclaim", f"{self.s.release}-credential-rewrap", namespace=ns):
+            raise StepFailed("the rewrap claim was deleted with the Jobs; it must be kept")
+        lines.append("reapplied; credentialRewrap off, claim kept")
+        return "; ".join(lines)
+
+    def kv_has(self, path: str, key: str) -> bool:
+        """Whether kionga/<path> holds key, read in the active OpenBao server
+        with the root token on stdin (never printed)."""
+        if not self.s.openbao_key_file:
+            raise StepFailed("needs --openbao-key-file")
+        with open(self.s.openbao_key_file) as handle:
+            token = json.load(handle)["root_token"]
+        pod = self.openbao_active()
+        try:
+            out = self.kube.run("exec", "-i", pod, "-c", "openbao", "--", "sh", "-c",
+                                'IFS= read -r t; BAO_TOKEN="$t"; export BAO_TOKEN; exec bao kv get -format=json -mount=kionga "$1"', "sh", path,
+                                input_text=token + "\n", namespace=self.s.openbao_namespace)
+        except RuntimeError as error:
+            if "No value found" in str(error):
+                return False
+            raise
+        return key in ((json.loads(out).get("data") or {}).get("data") or {})
+
+    def openbao_active(self) -> str:
+        pods = json.loads(self.kube.run("get", "pods", "-l", "app.kubernetes.io/name=openbao,component=server,openbao-active=true", "-o", "json",
+                                        namespace=self.s.openbao_namespace))["items"]
+        if not pods:
+            raise StepFailed("no active OpenBao server (label openbao-active=true)")
+        return pods[0]["metadata"]["name"]
+
+    def step_openbao_snapshot(self) -> str:
+        path = os.path.join(self.work_dir(), f"openbao-e2e-{int(time.time())}.snap")
+        try:
+            started = time.monotonic()
+            self.bootstrap("snapshot", "--snapshot-file", path)
+            archive = check_snapshot_file(path)
+            self.bootstrap("seed", "--rotate", f"{SNAPSHOT_MARKER}/MARKER=hex:16")
+            if not self.kv_has(SNAPSHOT_MARKER, "MARKER"):
+                raise StepFailed("the marker written after the snapshot cannot be read")
+            active = self.openbao_active()
+            spool = self.kube.run("exec", active, "-c", "openbao", "--", "df", "-k", "/tmp", namespace=self.s.openbao_namespace).splitlines()[-1]
+            self.bootstrap("restore", "--snapshot-file", path, "--confirm-restore")
+            restored_at = datetime.datetime.fromtimestamp(int(time.time()) + 1, datetime.timezone.utc)
+            restored = time.monotonic() - started
+            if self.kv_has(SNAPSHOT_MARKER, "MARKER"):
+                raise StepFailed("the marker written after the snapshot survived the restore")
+            externals: list[str] = []
+
+            def all_synced() -> bool:
+                externals.clear()
+                for namespace in (self.s.control_namespace, self.s.namespace):
+                    for item in self.kube.items("externalsecrets.external-secrets.io", namespace=namespace):
+                        if not refreshed_since(item, restored_at):
+                            externals.append(f"{namespace}/{item['metadata']['name']}: {describe(item)}")
+                return not externals
+            poll(all_synced, self.s.refresh_seconds * 3 + 60, 3, what="every ExternalSecret to sync after the restore",
+                 describe_last=lambda _: "; ".join(externals)[:800])
+            detail = f"snapshot {archive}; marker gone after restore ({restored:.0f}s); every ExternalSecret synced again"
+            if self.credentials:
+                # Tokens issued after the snapshot are gone: the gateway logs in again.
+                with self.gateway_api() as call:
+                    poll(lambda: self.credentials_open(call), 60, 5, what="the stored tokens to open after the restore")
+                detail += "; tokens still open"
+            return f"{detail}; server /tmp: {' '.join(spool.split()[1:4])} (1K-blocks used available)"
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
 
 STEPS = ["application", "recovery", "scale-up", "function", "agent", "model", "pipeline"]
-SECRET_STEPS = ["secrets", "secret-rotation", "workload-secret"]
-DEPENDS = {"recovery": "application", "scale-up": "application"}
+SECRET_STEPS = ["secrets", "secret-rotation", "workload-secret", "transit", "rewrap", "openbao-snapshot"]
+DEPENDS = {"recovery": "application", "scale-up": "application", "rewrap": "transit"}
 
 
 def run_steps(runner: Runner, selected: list[str]) -> list[dict]:
@@ -660,6 +1207,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--steps", default=",".join(STEPS))
     parser.add_argument("--openbao-key-file", default="", help="OpenBao key file, for the secret steps")
     parser.add_argument("--refresh-seconds", type=float, default=10, help="externalSecrets.refreshInterval of the install")
+    parser.add_argument("--helm-chart", default="", help="the chart the install used, for the transit and rewrap steps")
+    parser.add_argument("--helm-values", action="append", default=[], help="a values file of the install (repeat, in order)")
+    parser.add_argument("--helm-set-file", action="append", default=[], help="a --set-file of the install (repeat)")
+    parser.add_argument("--fake-hub-image", default="", help="an image with python3 for kind/ci/fake-hubs.py (transit step)")
+    parser.add_argument("--work-dir", default="", help="where the snapshot and copied job folders go (default: the temp folder)")
     parser.add_argument("--report", help="write results as JSON here")
     args = parser.parse_args(argv)
     selected = [step.strip() for step in args.steps.split(",") if step.strip()]
@@ -672,7 +1224,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         ca_file=args.ca_file, agent_image=args.agent_image, local_user=args.local_user, local_password=password,
                         model_name=args.model_name, model_version=args.model_version, timeout=args.timeout,
                         scale_down_seconds=args.scale_down_seconds, openbao_key_file=args.openbao_key_file,
-                        refresh_seconds=args.refresh_seconds)
+                        refresh_seconds=args.refresh_seconds, helm_chart=args.helm_chart, helm_values=args.helm_values,
+                        helm_set_files=args.helm_set_file, fake_hub_image=args.fake_hub_image, work_dir=args.work_dir)
     results = run_steps(Runner(settings, Kube(args.context, args.namespace), Http(args.ca_file)), selected)
     if args.report:
         with open(args.report, "w") as handle:

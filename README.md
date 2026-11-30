@@ -416,7 +416,15 @@ model become Ready and the model predicts, a pipeline runs through the Jobs
 executor. The lane installs OpenBao and External Secrets Operator, bootstraps
 and seeds OpenBao, and creates every platform Secret from it; the secret steps
 check that each ExternalSecret is Ready, that a value rotated in OpenBao rolls
-the gateway, and that an application loads a workload secret from OpenBao. It cannot pass until the operator controllers and the applications API
+the gateway, and that an application loads a workload secret from OpenBao.
+Then the credential steps: a Hugging Face and a GitHub token (fake values, checked
+by `kind/ci/fake-hubs.py`, which CoreDNS answers for both providers) are stored
+through the gateway with the static key; `kind/ci/transit-values.yaml` moves the
+credential key to OpenBao transit and both tokens still open; the
+`credentialRewrap` Job runs dry-run, apply, report (job folder copied out with
+`kubectl cp`), a second dry run with nothing left, restore and apply again; and
+an OpenBao snapshot is taken, a value written after it, and the restore removes
+it while every ExternalSecret syncs again. It cannot pass until the operator controllers and the applications API
 are in kiongahq/platform; until then, dispatch it with `platform_ref` set to their
 branch. Locally, `scripts/kind-ci-up.sh` does the same on Linux with Docker.
 
