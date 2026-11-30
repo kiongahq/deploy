@@ -16,7 +16,8 @@ components:
     port: 8080
     health: /api/v1/health
     ready: /api/v1/ready
-    secrets: [DATABASE_URL, OIDC_CLIENT_SECRET, KIONGA_INTERNAL_TOKEN, KIONGA_CREDENTIAL_KEY, KIONGA_LOCAL_PASSWORD]
+    # KIONGA_SIGNING_KEY: transit-values.yaml turns on OpenBao transit, which needs it.
+    secrets: [DATABASE_URL, OIDC_CLIENT_SECRET, KIONGA_INTERNAL_TOKEN, KIONGA_CREDENTIAL_KEY, KIONGA_SIGNING_KEY, KIONGA_LOCAL_PASSWORD]
 gatewayAutoscaling:
   enabled: false
 trustedCA:
@@ -66,9 +67,11 @@ kserve:
 networkPolicy:
   enabled: true
   externalEgress:
-    # PostgreSQL, MLflow and the object store run in kionga-data in this lane.
+    # PostgreSQL, MLflow and the object store run in kionga-data in this lane,
+    # and on 8443 the stand-in for huggingface.co and api.github.com
+    # (kind/ci/fake-hubs.py, started by the transit step).
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kionga-data}}}]
-      ports: [{port: 5432}, {port: 5000}, {port: 9000}]
+      ports: [{port: 5432}, {port: 5000}, {port: 9000}, {port: 8443}]
     # The Kubernetes API: the kubernetes Service and the kind node network.
     - to: [{ipBlock: {cidr: 10.96.0.1/32}}, {ipBlock: {cidr: 172.16.0.0/12}}]
       ports: [{port: 443}, {port: 6443}]
@@ -92,6 +95,7 @@ externalSecrets:
       - {secretKey: OIDC_CLIENT_SECRET, remoteRef: {key: gateway, property: OIDC_CLIENT_SECRET}}
       - {secretKey: KIONGA_INTERNAL_TOKEN, remoteRef: {key: shared, property: KIONGA_INTERNAL_TOKEN}}
       - {secretKey: KIONGA_CREDENTIAL_KEY, remoteRef: {key: gateway, property: KIONGA_CREDENTIAL_KEY}}
+      - {secretKey: KIONGA_SIGNING_KEY, remoteRef: {key: gateway, property: KIONGA_SIGNING_KEY}}
       - {secretKey: KIONGA_LOCAL_PASSWORD, remoteRef: {key: gateway, property: KIONGA_LOCAL_PASSWORD}}
     kionga-features:
       - {secretKey: REDIS_URL, remoteRef: {key: features, property: REDIS_URL}}
