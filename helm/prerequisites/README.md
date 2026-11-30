@@ -59,6 +59,16 @@ scripts/openbao-bootstrap.sh all --kube-context my-cluster --key-file ~/kionga-o
   encrypt and decrypt with its key and renewing its own token; tokens live one
   hour, at most 24). `--with-database` adds dynamic PostgreSQL credentials for the
   gateway.
+- `configure-policy` prints (JSON, no token needed) the policy for a token that
+  may run `configure` and nothing more, for example one you hand to someone who
+  runs it for you. Pass the same flags as `configure`. Every role, policy and
+  Kubernetes auth setting it can write is pinned to the exact value `configure`
+  sends, so the holder cannot bind a role to another policy, widen a policy or
+  point Kubernetes auth at another API server. It only reads mounts and the
+  transit key, so run the first `configure` with your own token. When a release
+  or your flags
+  change one of those values, regenerate it, review the difference and apply it
+  with your own token before the next `configure`.
 - `seed` writes platform secrets without printing them:
   `--from-dir DIR` (files at `DIR/gateway/DATABASE_URL` and so on),
   `--generate gateway/KIONGA_CREDENTIAL_KEY=base64:32` (only when absent) and

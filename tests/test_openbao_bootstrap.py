@@ -474,3 +474,91 @@ def test_snapshot_with_an_external_openbao_uses_the_local_cli(ready):
     snaps = [c for c in ready.calls() if c["tool"] == "bao" and c["argv"][:3] == ["operator", "raft", "snapshot"]]
     assert snaps[0]["pod"] == "external" and snaps[0]["addr"] == "https://bao.example.com:8200"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600 and target.read_bytes()[:2] == b"\x1f\x8b"
+
+
+# configure-policy ----------------------------------------------------------------
+# The policy a configure token holds when its holder must not gain more than
+# configure gives. tests/test_openbao_configure_policy_live.py proves the same
+# policy against a real OpenBao; these checks need no server.
+
+DB_URL = "postgresql://{{username}}:{{password}}@postgres.kionga-data.svc:5432/kionga?sslmode=verify-full"
+DB_FLAGS = ["--with-database", "--database-connection-url", DB_URL, "--database-admin-user", "kionga_admin"]
+
+
+def configure_policy(cluster, *args):
+    # No bao, no kubectl and no token: only bash and python3 on PATH.
+    env = {"PATH": os.path.dirname(sys.executable) + os.pathsep + "/usr/bin:/bin"}
+    result = subprocess.run(["bash", str(SCRIPT), "configure-policy", *args], capture_output=True, text=True,
+                            env=env, stdin=subprocess.DEVNULL)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["path"]
+
+
+def test_configure_policy_pins_every_write_configure_makes(cluster, tmp_path):
+    password = tmp_path / "pg"
+    password.write_text("pg-admin-password-value")
+    bootstrap(cluster, *DB_FLAGS, "--database-admin-password-file", str(password))
+    rules = configure_policy(cluster, *DB_FLAGS)
+    writes = [[a for a in c["argv"] if not a.startswith("-")] for c in cluster.calls()
+              if c["tool"] == "bao" and c["argv"][:1] == ["write"]]
+    # Init, unseal and the transit key belong to the ceremony's root token; the
+    # configure token may only read the key.
+    assert rules["transit/keys/kionga-credential"] == {"capabilities": ["read"]}
+    assert not [p for p in rules if p.startswith(("sys/mounts/", "sys/auth/"))]
+    writes = [w for w in writes if w[1] not in ("sys/unseal", "transit/keys/kionga-credential")]
+    assert len(writes) == 6  # auth config, database connection and role, three roles
+    for words in writes:
+        allowed = rules[words[1]]["allowed_parameters"]
+        for field in words[2:]:
+            name, value = field.split("=", 1)
+            assert name in allowed, (words[1], name)
+            if value not in ("-",) and allowed[name]:
+                assert allowed[name] == [value], (words[1], name)
+    for name in ("kionga-platform-read", "kionga-workspace-read", "kionga-gateway-transit", "kionga-gateway-database"):
+        assert rules[f"sys/policies/acl/{name}"]["allowed_parameters"] == {"policy": [policy(cluster, name)]}
+        assert rules[f"sys/policies/acl/{name}"]["capabilities"] == ["read", "update"]
+
+
+def test_configure_policy_binds_each_role_to_its_own_policies_only(cluster):
+    rules = configure_policy(cluster, "--release", "acme", "--release-namespace", "acme-system")
+    roles = {p: r["allowed_parameters"] for p, r in rules.items() if p.startswith("auth/kubernetes/role/")}
+    assert sorted(roles) == ["auth/kubernetes/role/acme-gateway", "auth/kubernetes/role/acme-platform",
+                             "auth/kubernetes/role/acme-workspace"]
+    assert roles["auth/kubernetes/role/acme-platform"]["token_policies"] == ["acme-platform-read"]
+    assert roles["auth/kubernetes/role/acme-gateway"]["token_policies"] == ["acme-gateway-transit"]
+    assert roles["auth/kubernetes/role/acme-platform"]["bound_service_account_names"] == ["acme-openbao-reader"]
+    assert roles["auth/kubernetes/role/acme-platform"]["bound_service_account_namespaces"] == ["acme-system"]
+    for allowed in roles.values():
+        # No policies alias, no other parameter, and no empty list (which means any value).
+        assert set(allowed) == {"bound_service_account_names", "bound_service_account_namespaces", "token_policies",
+                                "audience", "token_ttl", "token_max_ttl"}
+        assert all(len(values) == 1 for values in allowed.values())
+    # Nothing that grants access is open: every policy, role and the auth config is pinned.
+    for path, rule in rules.items():
+        assert "*" not in path and "delete" not in rule["capabilities"] and "patch" not in rule["capabilities"]
+        if path.startswith(("sys/policies/", "auth/kubernetes/")):
+            assert "*" not in rule["allowed_parameters"]
+    assert rules["auth/kubernetes/config"]["allowed_parameters"] == {"kubernetes_host": ["https://kubernetes.default.svc:443"]}
+
+
+def test_configure_policy_outside_the_cluster_pins_the_ca_bytes(cluster, tmp_path):
+    ca = tmp_path / "ca.crt"
+    ca.write_text("-----BEGIN CERTIFICATE-----\nk8s\n-----END CERTIFICATE-----\n")
+    jwt = tmp_path / "jwt"
+    jwt.write_text("reviewer-jwt-value")
+    rules = configure_policy(cluster, "--addr", "https://bao.example.com:8200", "--kubernetes-host",
+                             "https://api.example.com:6443", "--kubernetes-ca-file", str(ca), "--token-reviewer-jwt-file", str(jwt))
+    allowed = rules["auth/kubernetes/config"]["allowed_parameters"]
+    assert allowed == {"kubernetes_host": ["https://api.example.com:6443"], "kubernetes_ca_cert": [ca.read_text()],
+                       "token_reviewer_jwt": []}
+    assert "reviewer-jwt-value" not in json.dumps(rules)
+
+
+@pytest.mark.parametrize("args,message", [
+    (["--compose", "kionga"], "for Kubernetes installs"),
+    (["--kubernetes-host", "https://api.example.com/*"], "would be a glob"),
+])
+def test_configure_policy_refuses_what_it_cannot_pin(cluster, args, message):
+    result = cluster.run("configure-policy", *args)
+    assert result.returncode != 0 and message in result.stderr
+    assert cluster.calls() == []
