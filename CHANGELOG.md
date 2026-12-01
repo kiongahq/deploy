@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.3](https://github.com/kiongahq/deploy/compare/v0.2.2...v0.2.3) (2026-11-30)
+
+
+### Features
+
+* **functions:** RBAC, network policy and e2e for function schedules ([#76](https://github.com/kiongahq/deploy/issues/76)) ([86e1e05](https://github.com/kiongahq/deploy/commit/86e1e05b7ab9437e3fce0b3877d52daac985196d))
+
+
+### Fixes
+
+* **compose:** give the gateway a scoped blog media user, not the store's root keys ([#74](https://github.com/kiongahq/deploy/issues/74)) ([66b2c89](https://github.com/kiongahq/deploy/commit/66b2c89efc6384301dd235ce488bc981ef32b3e5))
+* **e2e:** make the scale-up step's in-flight load deterministic ([#73](https://github.com/kiongahq/deploy/issues/73)) ([5fad198](https://github.com/kiongahq/deploy/commit/5fad198c0bc532d1a29dda82193bd232e920503a))
+* **openbao:** pin every value a configure token may write ([#75](https://github.com/kiongahq/deploy/issues/75)) ([19557a9](https://github.com/kiongahq/deploy/commit/19557a91cb6867bf52ffec15809ea89751275845))
+* **prerequisites:** wait for the KServe webhook before installing runtime configs ([#79](https://github.com/kiongahq/deploy/issues/79)) ([ba89835](https://github.com/kiongahq/deploy/commit/ba89835e60b1aafabef6eca4ee388492c458d84f))
+
 ## [0.2.2](https://github.com/kiongahq/deploy/compare/v0.2.1...v0.2.2) (2026-11-30)
 
 
