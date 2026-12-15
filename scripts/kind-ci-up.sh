@@ -31,9 +31,13 @@ BOOTSTRAP=(bash "$ROOT/scripts/openbao-bootstrap.sh")
 for tool in docker kind kubectl helm openssl python3; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
-for repo in platform trace-proxy agent-runtime sdk-python; do
-  [[ -d "$SRC/$repo" ]] || { echo "Missing $SRC/$repo" >&2; exit 1; }
-done
+if [[ ${PUBLISHED_IMAGES:-false} == true ]]; then
+  [[ ${REHEARSE:-false} == true && -s "$RUNNER_TEMP/registry/config.json" ]]
+else
+  for repo in platform trace-proxy agent-runtime sdk-python; do
+    [[ -d "$SRC/$repo" ]] || { echo "Missing $SRC/$repo" >&2; exit 1; }
+  done
+fi
 
 chart="$ROOT/helm/kionga"
 initial=()
@@ -54,7 +58,7 @@ for node in $(kind get nodes --name "$CLUSTER"); do
 done
 docker network connect kind "$REGISTRY_NAME" 2>/dev/null || true
 
-step "Build images from source and push them to the local registry"
+step "Prepare platform images and the runner-local MLflow fixture"
 declare -A IMAGES
 build() { # build NAME CONTEXT [docker build args...]
   local name="$1" context="$2"; shift 2
@@ -63,31 +67,43 @@ build() { # build NAME CONTEXT [docker build args...]
   IMAGES[$name]="$(docker inspect --format '{{index .RepoDigests 0}}' "$REGISTRY/kionga/$name:e2e")"
   echo "$name -> ${IMAGES[$name]}"
 }
-# The gateway can come from a different platform ref (platform-gateway checkout).
-GATEWAY_SRC="$SRC/platform"
-[[ -d "$SRC/platform-gateway" ]] && GATEWAY_SRC="$SRC/platform-gateway"
-build gateway "$GATEWAY_SRC" -f "$GATEWAY_SRC/Dockerfile.gateway"
-for service in operator integration-worker feature-gateway storage-proxy; do
-  build "$service" "$SRC/platform/go" --build-arg "SERVICE=$service"
-done
-build trace-proxy "$SRC/trace-proxy"
-build agent-runtime "$SRC/agent-runtime" --build-arg SDK_SOURCE=local --build-context "sdk=$SRC/sdk-python"
 build mlflow "$ROOT/mlflow"
-{
-  echo "images:"
-  for name in gateway operator integration-worker feature-gateway storage-proxy trace-proxy agent-runtime; do
-    echo "  $name: ${IMAGES[$name]}"
+if [[ ${PUBLISHED_IMAGES:-false} == true ]]; then
+  cp "$ROOT/kind/ci/release/images.yaml" "$OUT/images.yaml"
+  printf '\nimagePullSecrets: [{name: ghcr-pull}]\n' >>"$OUT/images.yaml"
+  IMAGES[agent-runtime]=$(yq -r '.images."agent-runtime"' "$OUT/images.yaml")
+  [[ ${IMAGES[agent-runtime]} =~ ^ghcr[.]io/kiongahq/agent-runtime@sha256:[0-9a-f]{64}$ ]]
+else
+  # The gateway can come from a different platform ref (platform-gateway checkout).
+  GATEWAY_SRC="$SRC/platform"
+  [[ -d "$SRC/platform-gateway" ]] && GATEWAY_SRC="$SRC/platform-gateway"
+  build gateway "$GATEWAY_SRC" -f "$GATEWAY_SRC/Dockerfile.gateway"
+  for service in operator integration-worker feature-gateway storage-proxy; do
+    build "$service" "$SRC/platform/go" --build-arg "SERVICE=$service"
   done
-  for name in jupyter ide langflow langflow-sidecar langflow-agent-runtime; do
-    echo "  $name: $UNUSED_IMAGE"
-  done
-} >"$OUT/images.yaml"
+  build trace-proxy "$SRC/trace-proxy"
+  build agent-runtime "$SRC/agent-runtime" --build-arg SDK_SOURCE=local --build-context "sdk=$SRC/sdk-python"
+  {
+    echo "images:"
+    for name in gateway operator integration-worker feature-gateway storage-proxy trace-proxy agent-runtime; do
+      echo "  $name: ${IMAGES[$name]}"
+    done
+    for name in jupyter ide langflow langflow-sidecar langflow-agent-runtime; do
+      echo "  $name: $UNUSED_IMAGE"
+    done
+  } >"$OUT/images.yaml"
+fi
 printf 'agent_runtime=%s\nmlflow=%s\n' "${IMAGES[agent-runtime]}" "${IMAGES[mlflow]}" >"$OUT/images.env"
 
 if [[ ${REHEARSE:-false} == true ]]; then
   # The earlier chart does not grant CronJob access. Pair it with the earlier
   # operator only; keep the patched gateway on both revisions.
-  build previous-operator "$SRC/previous/go" --build-arg SERVICE=operator
+  if [[ ${PUBLISHED_IMAGES:-false} == true ]]; then
+    IMAGES[previous-operator]=$(yq -r '.images.operator' "$ROOT/kind/ci/release/previous.yaml")
+    [[ ${IMAGES[previous-operator]} =~ ^ghcr[.]io/kiongahq/operator@sha256:[0-9a-f]{64}$ ]]
+  else
+    build previous-operator "$SRC/previous/go" --build-arg SERVICE=operator
+  fi
   initial=(--set-string "images.operator=${IMAGES[previous-operator]}")
   printf '%s' "${IMAGES[previous-operator]}" >"$OUT/previous-operator"
   cat "$ROOT/kind/ci/rehearsal/oidc.yaml" >>"$OUT/images.yaml"
@@ -164,9 +180,20 @@ if [[ ${REHEARSE:-false} == true ]]; then
   done
 fi
 
+# Only release staging imports the runner's short-lived registry identity.
+pull_secret() {
+  bash "$ROOT/kind/ci/release/registry.sh" "$1"
+}
+if [[ ${PUBLISHED_IMAGES:-false} == true ]]; then
+  pull_secret kionga-system
+fi
 step "Kionga chart"
 helm upgrade --install kionga "$chart" "${initial[@]}" --kube-context "$CONTEXT" --namespace kionga-system \
   -f "$ROOT/kind/ci/values.yaml" -f "$OUT/images.yaml" --set-file "secretStore.openbao.caBundle=$OUT/openbao-ca.crt" --timeout 10m
+# The chart creates the workload namespace during the initial install.
+if [[ ${PUBLISHED_IMAGES:-false} == true ]]; then
+  pull_secret kionga-workloads
+fi
 for namespace in kionga-system kionga-workloads; do
   "${KUBECTL[@]}" -n "$namespace" wait --for=condition=Ready secretstore/kionga-store --timeout=180s
   "${KUBECTL[@]}" -n "$namespace" wait --for=condition=Ready externalsecret --all --timeout=180s
