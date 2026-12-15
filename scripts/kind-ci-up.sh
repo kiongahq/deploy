@@ -35,6 +35,14 @@ for repo in platform trace-proxy agent-runtime sdk-python; do
   [[ -d "$SRC/$repo" ]] || { echo "Missing $SRC/$repo" >&2; exit 1; }
 done
 
+chart="$ROOT/helm/kionga"
+initial=()
+if [[ ${REHEARSE:-false} == true ]]; then
+  [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+  [[ -z "$(kind get clusters)" && -f "$OUT/kionga-0.2.2.tgz" ]]
+  chart="$OUT/kionga-0.2.2.tgz"
+fi
+
 step "Local registry and kind cluster"
 if [[ "$(docker inspect -f '{{.State.Running}}' "$REGISTRY_NAME" 2>/dev/null || true)" != true ]]; then
   docker run -d --restart=always -p "127.0.0.1:5001:5000" --name "$REGISTRY_NAME" "$REGISTRY_IMAGE" >/dev/null
@@ -75,6 +83,15 @@ build mlflow "$ROOT/mlflow"
   done
 } >"$OUT/images.yaml"
 printf 'agent_runtime=%s\nmlflow=%s\n' "${IMAGES[agent-runtime]}" "${IMAGES[mlflow]}" >"$OUT/images.env"
+
+if [[ ${REHEARSE:-false} == true ]]; then
+  # The earlier chart does not grant CronJob access. Pair it with the earlier
+  # operator only; keep the patched gateway on both revisions.
+  build previous-operator "$SRC/previous/go" --build-arg SERVICE=operator
+  initial=(--set-string "images.operator=${IMAGES[previous-operator]}")
+  printf '%s' "${IMAGES[previous-operator]}" >"$OUT/previous-operator"
+  cat "$ROOT/kind/ci/rehearsal/oidc.yaml" >>"$OUT/images.yaml"
+fi
 
 step "Prerequisites"
 bash "$ROOT/helm/prerequisites/install.sh" --kube-context "$CONTEXT" --ingress traefik --traefik-values "$ROOT/kind/ci/traefik-values.yaml" \
@@ -136,8 +153,19 @@ seed_dir="$OUT/openbao-seed"
 find "$seed_dir" -type f -delete
 find "$seed_dir" -depth -type d -empty -delete
 
+if [[ ${REHEARSE:-false} == true ]]; then
+  step "Redis and Kafka REST for feature and worker readiness"
+  "${KUBECTL[@]}" apply -f "$ROOT/kind/ci/rehearsal/services.yaml"
+  "${KUBECTL[@]}" -n kionga-data rollout status deployment/rehearsal-data --timeout=5m
+  for resource in model agent tool connection workspace; do
+    "${KUBECTL[@]}" -n kionga-data exec deployment/rehearsal-data -c kafka -- \
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create --if-not-exists \
+      --partitions 2 --replication-factor 1 --topic "kionga.$resource.commands"
+  done
+fi
+
 step "Kionga chart"
-helm upgrade --install kionga "$ROOT/helm/kionga" --kube-context "$CONTEXT" --namespace kionga-system \
+helm upgrade --install kionga "$chart" "${initial[@]}" --kube-context "$CONTEXT" --namespace kionga-system \
   -f "$ROOT/kind/ci/values.yaml" -f "$OUT/images.yaml" --set-file "secretStore.openbao.caBundle=$OUT/openbao-ca.crt" --timeout 10m
 for namespace in kionga-system kionga-workloads; do
   "${KUBECTL[@]}" -n "$namespace" wait --for=condition=Ready secretstore/kionga-store --timeout=180s
@@ -149,9 +177,9 @@ done
 
 step "Preflight against the live store"
 # A Ready store passes; a store that does not exist stops the upgrade.
-helm upgrade kionga "$ROOT/helm/kionga" --kube-context "$CONTEXT" --namespace kionga-system --dry-run=server \
+helm upgrade kionga "$chart" "${initial[@]}" --kube-context "$CONTEXT" --namespace kionga-system --dry-run=server \
   -f "$ROOT/kind/ci/values.yaml" -f "$OUT/images.yaml" --set-file "secretStore.openbao.caBundle=$OUT/openbao-ca.crt" >/dev/null
-if helm upgrade kionga "$ROOT/helm/kionga" --kube-context "$CONTEXT" --namespace kionga-system --dry-run=server \
+if helm upgrade kionga "$chart" "${initial[@]}" --kube-context "$CONTEXT" --namespace kionga-system --dry-run=server \
     -f "$ROOT/kind/ci/values.yaml" -f "$OUT/images.yaml" --set secretStore.openbao.enabled=false --set externalSecrets.workspaceTargets=null \
     --set externalSecrets.storeName=kionga-missing-store >/dev/null 2>"$OUT/preflight-missing.log"; then
   echo "the preflight accepted a SecretStore that does not exist" >&2; exit 1
