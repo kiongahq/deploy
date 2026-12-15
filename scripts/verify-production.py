@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import socket
 import ssl
 import subprocess
@@ -20,10 +21,25 @@ def kubectl(context, namespace, *args):
         ["kubectl", "--context", context, "-n", namespace, *args, "-o", "json"],
         check=True, capture_output=True, text=True, timeout=30,
     )
+    if "--ignore-not-found" in args and not result.stdout.strip():
+        return {}
     return json.loads(result.stdout)
 
 
-def check_cluster(context, namespace, release, workspace_namespace, expect_monitoring):
+def check_ingress_origin(origin, host):
+    parsed = urlparse(origin)
+    assert (parsed.scheme == "https" and parsed.hostname and parsed.username is None and
+            parsed.path in ("", "/") and not parsed.params and not parsed.query and not parsed.fragment), \
+        "provide an HTTPS origin without credentials, path, query or fragment"
+    hostname = parsed.hostname
+    if host.startswith("*."):
+        label, _, suffix = hostname.partition(".")
+        assert label and label != "*" and suffix == host[2:], "workspace origin does not match ingress"
+    else:
+        assert hostname == host, "control origin does not match ingress"
+
+
+def check_cluster(context, namespace, release, workspace_namespace, expect_monitoring, origin, workspace_host):
     deployments = kubectl(context, namespace, "get", "deployments", "-l", f"app.kubernetes.io/instance={release}")
     components = {item["metadata"]["name"].removeprefix(release + "-"): item for item in deployments["items"]}
     required = {"gateway", "operator", "integration-worker", "feature-gateway", "storage-proxy", "trace-proxy"}
@@ -31,9 +47,14 @@ def check_cluster(context, namespace, release, workspace_namespace, expect_monit
     for name in required:
         item = components[name]
         desired = item["spec"].get("replicas", 1)
-        assert desired >= 2 and item.get("status", {}).get("readyReplicas", 0) >= desired, f"{name} replicas are not ready"
+        status = item.get("status", {})
+        assert desired >= 2 and status.get("readyReplicas", 0) >= desired, f"{name} replicas are not ready"
+        # Ready replicas alone can all belong to the previous ReplicaSet.
+        assert (status.get("observedGeneration", 0) >= item["metadata"]["generation"] and
+                status.get("updatedReplicas", 0) == status.get("replicas", 0) == desired and
+                status.get("availableReplicas", 0) >= desired), f"{name} rollout is incomplete"
         container = item["spec"]["template"]["spec"]["containers"][0]
-        assert "@sha256:" in container["image"], f"{name} image is not pinned"
+        assert re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", container["image"]), f"{name} image is not pinned"
         assert container.get("readinessProbe") and container.get("livenessProbe"), f"{name} probes are missing"
     budgets = {item["metadata"]["name"] for item in kubectl(context, namespace, "get", "pdb")["items"]}
     assert {release + "-" + name for name in required} <= budgets, "a component disruption budget is missing"
@@ -41,13 +62,22 @@ def check_cluster(context, namespace, release, workspace_namespace, expect_monit
     assert release + "-control" in control_policies and release + "-edge" in control_policies, "control network policies are missing"
     ingress = kubectl(context, namespace, "get", "ingress", release)
     assert ingress["spec"].get("tls"), "control ingress has no TLS"
-    workspace_ingress = kubectl(context, namespace, "get", "ingress", release + "-workspaces")
-    assert workspace_ingress["spec"].get("tls"), "workspace ingress has no TLS"
-    assert workspace_ingress["spec"]["rules"][0]["host"].startswith("*."), "workspace ingress is not isolated by hostname"
-    for route in (ingress, workspace_ingress):
-        secret_name = route["spec"]["tls"][0]["secretName"]
-        certificate = kubectl(context, namespace, "get", "secret", secret_name)
-        assert certificate.get("type") == "kubernetes.io/tls" and {"tls.crt", "tls.key"} <= certificate.get("data", {}).keys(), f"TLS Secret {secret_name} is incomplete"
+    routes = [(ingress, origin)]
+    if workspace_host is not None:
+        workspace = kubectl(context, namespace, "get", "ingress", release + "-workspaces")
+        assert workspace["spec"].get("tls"), "workspace ingress has no TLS"
+        wildcard = workspace["spec"]["rules"][0]["host"]
+        assert wildcard.startswith("*."), "workspace ingress is not isolated by hostname"
+        assert ingress["spec"]["rules"][0]["host"].partition(".")[2] != wildcard[2:], \
+            "control host overlaps the workspace wildcard"
+        routes.append((workspace, workspace_host))
+    else:
+        workspace = kubectl(context, namespace, "get", "ingress", release + "-workspaces", "--ignore-not-found")
+        assert workspace == {}, "workspace ingress exists; provide --workspace-host to verify it"
+    for route, endpoint in routes:
+        host = route["spec"]["rules"][0]["host"]
+        check_ingress_origin(endpoint, host)
+        assert any(t.get("secretName") and host in t.get("hosts", []) for t in route["spec"]["tls"]), f"missing TLS binding for {host}"
     hpa = kubectl(context, namespace, "get", "hpa", release + "-gateway")
     assert hpa["spec"]["minReplicas"] >= 2, "gateway HPA minimum is below two"
     hpa_conditions = hpa.get("status", {}).get("conditions", [])
@@ -116,9 +146,12 @@ def check_certificate(origin, minimum_days):
 def check_http(origin, workspace_host, admin_token, user_token, forbidden_project, minimum_cert_days):
     origin = origin.rstrip("/")
     assert origin.startswith("https://"), "public origin must be HTTPS"
-    assert workspace_host.startswith("https://") and workspace_host != origin, "workspace host must be a separate HTTPS origin"
     check_certificate(origin, minimum_cert_days)
-    check_certificate(workspace_host, minimum_cert_days)
+    if workspace_host is not None:
+        workspace_host = workspace_host.rstrip("/")
+        assert workspace_host.startswith("https://") and urlparse(workspace_host).hostname != urlparse(origin).hostname, \
+            "workspace host must be a separate HTTPS hostname"
+        check_certificate(workspace_host, minimum_cert_days)
     checks = [
         (origin + "/api/v1/ready", "", {200}, "readiness"),
         (origin + "/api/v1/me", "", {401}, "anonymous API denial"),
@@ -129,8 +162,9 @@ def check_http(origin, workspace_host, admin_token, user_token, forbidden_projec
         (origin + "/api/v1/projects/" + forbidden_project, admin_token, {200}, "cross-project fixture existence"),
         (origin + "/api/v1/projects/" + forbidden_project, user_token, {403, 404}, "cross-project denial"),
         (origin + "/workspaces/workbench/lab", user_token, {404}, "same-origin workspace denial"),
-        (workspace_host.rstrip("/") + "/workspaces/workbench/lab", "", {401}, "anonymous workspace denial"),
     ]
+    if workspace_host is not None:
+        checks.append((workspace_host + "/workspaces/workbench/lab", "", {401}, "anonymous workspace denial"))
     for url, token, expected, label in checks:
         status, _ = request(url, token)
         assert status in expected, f"{label}: received {status}, expected {sorted(expected)}"
@@ -161,13 +195,18 @@ def check_workspace_handoff(origin, workspace_host, user_token):
 
 
 def main():
+    if not __debug__:
+        sys.exit("Acceptance requires assertions. Disable Python optimization (-O or PYTHONOPTIMIZE).")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
     parser.add_argument("--namespace", default="kionga-system")
     parser.add_argument("--workspace-namespace", default="kionga-workloads")
     parser.add_argument("--release", default="kionga")
     parser.add_argument("--origin", required=True)
-    parser.add_argument("--workspace-host", required=True, help="a provisioned workbench hostname")
+    workspace = parser.add_mutually_exclusive_group(required=True)
+    workspace.add_argument("--workspace-host", help="a provisioned HTTPS workbench origin")
+    workspace.add_argument("--no-workspace-ingress", action="store_true",
+                           help="for workspaceIngress.enabled=false; omit the workspace route and its HTTPS checks")
     parser.add_argument("--admin-token-file", type=Path, required=True)
     parser.add_argument("--user-token-file", type=Path, required=True)
     parser.add_argument("--forbidden-project", required=True, help="project not assigned to test user")
@@ -175,10 +214,13 @@ def main():
     parser.add_argument("--expect-monitoring", action="store_true", help="require chart ServiceMonitors and alert rules")
     parser.add_argument("--min-cert-days", type=int, default=14)
     args = parser.parse_args()
+    if args.no_workspace_ingress and args.test_workspace_handoff:
+        parser.error("--test-workspace-handoff is incompatible with --no-workspace-ingress")
     admin_token = args.admin_token_file.read_text().strip()
     user_token = args.user_token_file.read_text().strip()
     assert admin_token and user_token and admin_token != user_token, "distinct test identity tokens are required"
-    check_cluster(args.context, args.namespace, args.release, args.workspace_namespace, args.expect_monitoring)
+    check_cluster(args.context, args.namespace, args.release, args.workspace_namespace, args.expect_monitoring,
+                  args.origin, args.workspace_host)
     check_http(args.origin, args.workspace_host, admin_token, user_token, args.forbidden_project, args.min_cert_days)
     if args.test_workspace_handoff:
         check_workspace_handoff(args.origin, args.workspace_host, user_token)

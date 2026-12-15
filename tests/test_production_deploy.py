@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
@@ -273,3 +274,173 @@ def test_kubernetes_pipeline_executor_is_opt_in_and_namespaced(tmp_path):
     binding = next(d for d in docs if d["kind"] == "RoleBinding"
                    and d["metadata"]["name"].endswith("pipeline-executor"))
     assert binding["subjects"][0]["name"] == "kionga-gateway"
+
+verify_spec = importlib.util.spec_from_file_location("verify_production", ROOT / "scripts/verify-production.py")
+assert verify_spec and verify_spec.loader
+verify = importlib.util.module_from_spec(verify_spec)
+verify_spec.loader.exec_module(verify)
+
+
+@pytest.fixture
+def staged_cluster(tmp_path, monkeypatch):
+    # Use the chart's actual names, namespaces, probes and policies. Supply only
+    # the cluster state that Helm cannot render.
+    docs = render_chart(tmp_path)
+    ready = {"type": "Ready", "status": "True"}
+    for doc in docs:
+        kind = doc["kind"]
+        if kind == "Deployment":
+            if "replicas" not in doc["spec"]:
+                hpa = next(d for d in docs if d["kind"] == "HorizontalPodAutoscaler" and
+                           d["spec"]["scaleTargetRef"]["name"] == doc["metadata"]["name"])
+                doc["spec"]["replicas"] = hpa["spec"]["minReplicas"]
+            count = doc["spec"]["replicas"]
+            doc["metadata"]["generation"] = 2
+            doc["status"] = dict(observedGeneration=2, replicas=count, readyReplicas=count,
+                                 availableReplicas=count, updatedReplicas=count)
+        elif kind == "HorizontalPodAutoscaler":
+            doc["status"] = {"conditions": [{"type": "AbleToScale", "status": "True"}]}
+        elif kind == "ExternalSecret":
+            doc["status"] = {"conditions": [ready]}
+    for zone in ("one", "two", "two"):
+        docs.append({"kind": "Node", "metadata": {"labels": {"topology.kubernetes.io/zone": zone}},
+                     "status": {"conditions": [ready]}})
+    kinds = {"deployments": "Deployment", "pdb": "PodDisruptionBudget", "networkpolicy": "NetworkPolicy",
+             "ingress": "Ingress", "hpa": "HorizontalPodAutoscaler", "namespace": "Namespace",
+             "externalsecrets": "ExternalSecret", "servicemonitors": "ServiceMonitor",
+             "prometheusrules": "PrometheusRule", "nodes": "Node"}
+
+    def get(context, namespace, verb, resource, *args):
+        assert context == "stage" and verb == "get"
+        assert resource in kinds, f"unexpected read: {resource}"
+        items = [d for d in docs if d["kind"] == kinds[resource] and
+                 d["metadata"].get("namespace", "kionga-system") == namespace]
+        if args and args[0] != "-l":
+            match = next((d for d in items if d["metadata"]["name"] == args[0]), None)
+            assert match or "--ignore-not-found" in args
+            return match or {}
+        return {"items": items}
+
+    monkeypatch.setattr(verify, "kubectl", get)
+    return docs
+
+
+CLUSTER = ("stage", "kionga-system", "kionga", "kionga-workloads", True)
+ORIGINS = ("https://kionga.example.com", "https://user.workspaces.example.com")
+
+
+def test_acceptance_never_reads_secrets(staged_cluster):
+    verify.check_cluster(*CLUSTER, *ORIGINS)
+
+
+@pytest.mark.parametrize("mode", ["default", "disabled"])
+def test_acceptance_cli(staged_cluster, tmp_path, monkeypatch, mode):
+    args = ["verify-production.py", "--context", "stage", "--origin", "https://kionga.example.com",
+            "--forbidden-project", "other", "--expect-monitoring"]
+    for role in ("user", "admin"):
+        path = tmp_path / role
+        path.write_text(role)
+        args.extend([f"--{role}-token-file", str(path)])
+    hosts = ["https://kionga.example.com"]
+    statuses = [200, 401, 200, 200, 200, 403, 200, 404, 404]
+    if mode == "disabled":
+        staged_cluster[:] = [d for d in staged_cluster if not (d["kind"] == "Ingress" and
+                             d["metadata"]["name"] == "kionga-workspaces")]
+        args.append("--no-workspace-ingress")
+    else:
+        hosts.append("https://user.workspaces.example.com")
+        args.extend(["--workspace-host", hosts[-1]])
+        statuses.append(401)
+    checked = []
+    monkeypatch.setattr("sys.argv", args)
+    monkeypatch.setattr(verify, "check_certificate", lambda host, days: checked.append(host))
+    monkeypatch.setattr(verify, "exchange", lambda url, **kw: (statuses.pop(0), b"", {}))
+    verify.main()
+    assert checked == hosts and not statuses
+
+
+@pytest.mark.parametrize("flag", ["--test-workspace-handoff", "--workspace-host=https://workspace.example.com"])
+def test_acceptance_rejects_conflicting_flags(monkeypatch, flag, capsys):
+    monkeypatch.setattr("sys.argv", ["verify", "--context", "stage", "--origin", "https://kionga.example.com",
+                        "--admin-token-file", "missing", "--user-token-file", "missing", "--forbidden-project", "other",
+                        "--no-workspace-ingress", flag])
+    with pytest.raises(SystemExit):
+        verify.main()
+    assert "--no-workspace-ingress" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("problem, message", [
+    ("budget", "disruption budget"), ("tag", "not pinned"), ("bad-digest", "not pinned"),
+    ("observedGeneration", "rollout"), ("updatedReplicas", "rollout"), ("availableReplicas", "rollout"),
+    ("replicas", "rollout"), ("binding", "TLS binding"),
+])
+def test_acceptance_incomplete_rollout(staged_cluster, problem, message):
+    deployment = next(d for d in staged_cluster if d["kind"] == "Deployment")
+    if problem == "budget":
+        staged_cluster.remove(next(d for d in staged_cluster if d["kind"] == "PodDisruptionBudget"))
+    elif problem in {"tag", "bad-digest"}:
+        image = "registry/example" + (":latest" if problem == "tag" else "@sha256:short")
+        deployment["spec"]["template"]["spec"]["containers"][0]["image"] = image
+    elif problem == "binding":
+        next(d for d in staged_cluster if d["kind"] == "Ingress")["spec"]["tls"][0]["hosts"] = []
+    else:
+        deployment["status"][problem] += 1 if problem == "replicas" else -1
+    with pytest.raises(AssertionError, match=message):
+        verify.check_cluster(*CLUSTER, *ORIGINS)
+
+
+@pytest.mark.parametrize("replay", [401, 303])
+def test_acceptance_workspace_handoff(monkeypatch, replay):
+    host = "https://user.workspaces.example.com"
+    handoff = {"url": host + "/_kionga/redeem", "ticket": "once", "next": "/workspaces/workbench/lab"}
+    responses = iter([(200, json.dumps(handoff).encode(), {}),
+                      (303, b"", {"Location": handoff["next"],
+                                  "Set-Cookie": "kionga_workspace_session=example; Secure; HttpOnly"}),
+                      (replay, b"", {}), (200, b"", {}), (204, b"", {}), (401, b"", {})])
+    monkeypatch.setattr(verify, "exchange", lambda url, **kw: next(responses))
+    if replay == 303:
+        with pytest.raises(AssertionError, match="replayed"):
+            verify.check_workspace_handoff("https://kionga.example.com", host, "user")
+    else:
+        verify.check_workspace_handoff("https://kionga.example.com", host, "user")
+        assert next(responses, None) is None
+
+
+def test_acceptance_refuses_optimized_mode():
+    result = subprocess.run([sys.executable, "-O", str(ROOT / "scripts/verify-production.py"), "--help"],
+                            text=True, capture_output=True)
+    assert result.returncode != 0 and "assertions" in result.stderr
+
+
+@pytest.mark.parametrize("origin, workspace", [
+    ("https://other.example.com", "https://user.workspaces.example.com"),
+    ("https://kionga.example.com", "https://foreign.example.com"),
+    ("https://kionga.example.com", "https://nested.user.workspaces.example.com"),
+    ("https://kionga.example.com/path", "https://user.workspaces.example.com"),
+])
+def test_acceptance_rejects_unrelated_origins(staged_cluster, origin, workspace):
+    with pytest.raises(AssertionError, match="origin"):
+        verify.check_cluster(*CLUSTER, origin=origin, workspace_host=workspace)
+
+
+def test_acceptance_cannot_skip_existing_workspace_ingress(staged_cluster):
+    with pytest.raises(AssertionError, match="workspace ingress exists"):
+        verify.check_cluster(*CLUSTER, ORIGINS[0], None)
+
+
+def test_acceptance_control_outside_workspace_wildcard(staged_cluster):
+    control = next(d for d in staged_cluster if d["kind"] == "Ingress" and d["metadata"]["name"] == "kionga")
+    host = "gateway.workspaces.example.com"
+    control["spec"]["rules"][0]["host"] = host
+    control["spec"]["tls"][0]["hosts"] = [host]
+    with pytest.raises(AssertionError, match="wildcard"):
+        verify.check_cluster(*CLUSTER, "https://" + host, ORIGINS[1])
+
+
+def test_acceptance_absent_ingress_requires_successful_lookup(monkeypatch):
+    def absent(args, **kwargs):
+        assert kwargs["check"] and "--ignore-not-found" in args
+        return subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", absent)
+    assert verify.kubectl("stage", "control", "get", "ingress", "example", "--ignore-not-found") == {}
