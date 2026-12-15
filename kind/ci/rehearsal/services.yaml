@@ -1,0 +1,58 @@
+# Disposable dependencies for the real feature and lifecycle readiness probes.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: rehearsal-data, namespace: kionga-data}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: rehearsal-data}}
+  template:
+    metadata:
+      labels: {app: rehearsal-data}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: redis
+          image: redis:7.4.5-alpine@sha256:bb186d083732f669da90be8b0f975a37812b15e913465bb14d845db72a4e3e08
+          readinessProbe: {tcpSocket: {port: 6379}, periodSeconds: 5}
+        - name: kafka
+          image: apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
+          env:
+            - {name: KAFKA_NODE_ID, value: "1"}
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://127.0.0.1:9092"}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@127.0.0.1:9093"}
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, value: "0"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xms128m -Xmx384m"}
+          readinessProbe: {tcpSocket: {port: 9092}, periodSeconds: 5}
+        - name: karapace
+          image: ghcr.io/aiven-open/karapace:6.1.4@sha256:1e156e16a4a757292d13032ee04a5077e9b0a9038bd7da9fdb05e093c27090a9
+          command: [python3, -m, karapace.kafka_rest_apis]
+          env:
+            - {name: KARAPACE_KARAPACE_REST, value: "true"}
+            - {name: KARAPACE_KARAPACE_REGISTRY, value: "false"}
+            - {name: KARAPACE_HOST, value: "0.0.0.0"}
+            - {name: KARAPACE_PORT, value: "8082"}
+            - {name: KARAPACE_ADVERTISED_HOSTNAME, value: kafka-rest.kionga-data.svc}
+            - {name: KARAPACE_ADVERTISED_PROTOCOL, value: http}
+            - {name: KARAPACE_REST_BASE_URI, value: "http://kafka-rest.kionga-data.svc:8082"}
+            - {name: KARAPACE_BOOTSTRAP_URI, value: "127.0.0.1:9092"}
+          readinessProbe: {httpGet: {path: /_health, port: 8082}, periodSeconds: 5}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kafka-rest, namespace: kionga-data}
+spec:
+  selector: {app: rehearsal-data}
+  ports: [{port: 8082}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: kionga-data}
+spec:
+  selector: {app: rehearsal-data}
+  ports: [{port: 6379}]

@@ -33,7 +33,8 @@ def main(folder):
 
     def send(path, data=None):
         try:
-            return client.request("POST" if data is not None else "GET", path, data=data,
+            headers = {"Origin": DEX if path.startswith(DEX + "/") else GATEWAY} if data is not None else {}
+            return client.request("POST" if data is not None else "GET", path, data=data, headers=headers,
                                   allow_redirects=False, timeout=20)
         except requests.RequestException as exc:
             raise RuntimeError(type(exc).__name__ + " during SSO") from None

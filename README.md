@@ -454,7 +454,8 @@ checksums of both published chart archives, boots v0.2.2 with the earlier
 operator, upgrades to v0.2.3, rolls back to revision 1 and reapplies v0.2.3.
 The patched gateway stays in place. Each revision must serve traffic and
 complete a Dex login, user identity check, admin denial and logout over TLS.
-The test restores a PostgreSQL dump into a separate database and backs up and
+The cluster includes Redis for feature checks and Kafka with Karapace for the
+integration workers. The test restores a PostgreSQL dump into a separate database and backs up and
 restores model objects into a fresh bucket, checking keys and SHA-256 hashes.
 Only synthetic data is used. The normal runtime suite follows the final upgrade.
 
