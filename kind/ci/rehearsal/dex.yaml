@@ -1,0 +1,66 @@
+# Disposable OIDC issuer. The client secret comes from the test gateway's
+# existing ExternalSecret. Only this pod receives the synthetic password hash.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: dex-tls, namespace: kionga-system}
+spec:
+  secretName: dex-tls
+  dnsNames: [dex.kionga-system.svc]
+  ipAddresses: ["127.0.0.1"]
+  issuerRef: {kind: ClusterIssuer, name: kionga-e2e-ca, group: cert-manager.io}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: dex-config, namespace: kionga-system}
+data:
+  dex.yaml: |
+    issuer: https://dex.kionga-system.svc:5556
+    storage: {type: memory}
+    web: {https: "0.0.0.0:5556", tlsCert: /cert/tls.crt, tlsKey: /cert/tls.key}
+    oauth2: {skipApprovalScreen: true, responseTypes: [code]}
+    staticClients:
+      - id: kionga
+        name: Kionga
+        secretEnv: CLIENT_SECRET
+        redirectURIs: ["https://kionga.127.0.0.1.sslip.io/auth/callback"]
+    enablePasswordDB: true
+    staticPasswords:
+      - email: stage@example.test
+        hashFromEnv: USER_HASH
+        username: stage
+        userID: stage-user
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dex, namespace: kionga-system}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: dex}}
+  template:
+    metadata:
+      labels: {app: dex, app.kubernetes.io/instance: kionga}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: dex
+          image: ghcr.io/dexidp/dex:v2.46.0@sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
+          command: [dex, serve, /config/dex.yaml]
+          env:
+            - name: CLIENT_SECRET
+              valueFrom: {secretKeyRef: {name: kionga-gateway, key: OIDC_CLIENT_SECRET}}
+            - name: USER_HASH
+              valueFrom: {secretKeyRef: {name: dex-user, key: hash}}
+          readinessProbe: {tcpSocket: {port: 5556}, periodSeconds: 3}
+          volumeMounts:
+            - {name: cert, mountPath: /cert, readOnly: true}
+            - {name: config, mountPath: /config, readOnly: true}
+      volumes:
+        - {name: cert, secret: {secretName: dex-tls}}
+        - {name: config, configMap: {name: dex-config}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dex, namespace: kionga-system}
+spec:
+  selector: {app: dex}
+  ports: [{port: 5556, targetPort: 5556}]
