@@ -463,6 +463,22 @@ These are source-built images in the runner's local registry. This test does
 not prove that release images can be pulled, that an external identity provider
 works, or that a production backup meets a recovery time objective.
 
+### Test the published images
+
+The **Release rehearsal** workflow checks `kind/ci/release/images.yaml` on fresh
+Linux runners. It pulls and verifies all twelve references before starting a
+separate Kind cluster. The cluster uses the published chart archives and
+registry images rather than building Kionga from source. Only the MLflow test
+fixture is built locally. The previous operator is from `previous.yaml`;
+rollback restores that operator and the previous chart, not the old gateway.
+The workflow repeats the Dex, restore and runtime checks after installing the
+candidate. Workspace images are pulled, not interactively tested.
+
+The Actions identity needs package read access. Its short-lived registry file
+stays on the runner and in the two disposable namespaces. For a self-hosted
+installation, supply your own pull credentials and site configuration. A CI
+result does not verify your registry account, storage class or identity provider.
+
 ### Verify a staged self-hosted release
 
 Use a clean staging cluster with the chart and image digests you intend to ship.
