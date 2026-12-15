@@ -446,6 +446,22 @@ it while every ExternalSecret syncs again. It cannot pass until the operator con
 are in kiongahq/platform; until then, dispatch it with `platform_ref` set to their
 branch. Locally, `scripts/kind-ci-up.sh` does the same on Linux with Docker.
 
+### Rehearse a release on disposable Kind
+
+Run **Kubernetes e2e** manually with `rehearse` enabled and immutable component
+commits. This mode requires a fresh GitHub-hosted runner. It verifies the
+checksums of both published chart archives, boots v0.2.2 with the earlier
+operator, upgrades to v0.2.3, rolls back to revision 1 and reapplies v0.2.3.
+The patched gateway stays in place. Each revision must serve traffic and
+complete a Dex login, user identity check, admin denial and logout over TLS.
+The test restores a PostgreSQL dump into a separate database and backs up and
+restores model objects into a fresh bucket, checking keys and SHA-256 hashes.
+Only synthetic data is used. The normal runtime suite follows the final upgrade.
+
+These are source-built images in the runner's local registry. This test does
+not prove that release images can be pulled, that an external identity provider
+works, or that a production backup meets a recovery time objective.
+
 ### Verify a staged self-hosted release
 
 Use a clean staging cluster with the chart and image digests you intend to ship.
