@@ -43,7 +43,13 @@ trap 'kill "$forward" 2>/dev/null || true' EXIT
 curl --retry 10 --retry-connrefused --cacert "$OUT/ca.crt" -fsS https://127.0.0.1:15556/.well-known/openid-configuration -o /dev/null
 previous=$(<"$OUT/previous-operator")
 current=$(yq -r '.images.operator' "$OUT/images.yaml")
-[[ $previous != "$current" && $current == localhost:5001/*@sha256:* ]]
+[[ $previous != "$current" ]]
+if [[ ${PUBLISHED_IMAGES:-false} == true ]]; then
+  [[ $current == "$(yq -r '.images.operator' kind/ci/release/images.yaml)" ]]
+  [[ $previous == "$(yq -r '.images.operator' kind/ci/release/previous.yaml)" ]]
+else
+  [[ $current == localhost:5001/*@sha256:* ]]
+fi
 
 accept() {
   local revision=$1 version=$2 operator=$3
@@ -58,6 +64,8 @@ accept() {
         length >= 2 and all(.[]; .spec.containers[0].image == $expected and
           .status.containerStatuses[0].ready and (.status.containerStatuses[0].imageID | length > 0))'
     echo "revision $revision: $name $expected"
+    "${k[@]}" get pods -l "app.kubernetes.io/instance=kionga,app.kubernetes.io/component=$name" -o json |
+      jq -r '.items[] | select(.metadata.deletionTimestamp == null) | [.metadata.name, .status.containerStatuses[0].imageID] | @tsv'
   done
   curl --retry 6 --cacert "$OUT/ca.crt" -fsS https://kionga.127.0.0.1.sslip.io/api/v1/ready -o /dev/null
   python3 "$fixtures/sso.py" "$OUT"

@@ -1,0 +1,18 @@
+# For isolated rollback only. Helm v0.2.2.
+# platform v0.2.3 c54cea6afd3a21cfa364a01c36b17d659434ee24
+# workspace v0.1.2 ffa5669ebe31595fc7957e9d652d1d2b45f05749
+# agent-runtime v0.2.1 57e4e61e9f0652e15a282aa19805d3d4e1443886
+# trace-proxy bf90f1ddd2cba291960cd6f8de251c9dd9d2f28e from CI run 43045375427, not a release
+images:
+  gateway: ghcr.io/kiongahq/gateway@sha256:b39ba7984e23b5beb7ba7dacf30dc3147aee3161ba2cd53f55f5d9ba7212e781
+  operator: ghcr.io/kiongahq/operator@sha256:e4f860fca9edeb2d5169f0f65982f2d39e5c823059add7004edeccb76377d525
+  integration-worker: ghcr.io/kiongahq/integration-worker@sha256:35d06a68c902ce0d545dc6b94de6053b3f3fd4547513481ea938a0f06af26e56
+  feature-gateway: ghcr.io/kiongahq/feature-gateway@sha256:31822ab030e42b64e54178d21f08bcd0d2fac18e8ccf262daefecbd84622d829
+  storage-proxy: ghcr.io/kiongahq/storage-proxy@sha256:e35a0919e03c65f289ab7db371b54b6bbdc1b6125e24c1d6aacc369c4a6b89f3
+  trace-proxy: ghcr.io/kiongahq/trace-proxy@sha256:5abcbc774bc43a61eb47950dc9d3964e15205abe6047e34b949ed89c13564eff
+  jupyter: ghcr.io/kiongahq/jupyter@sha256:ef17653760326f49083933dcf805f48da4a8d3ff82be9c9cb88febb3460b1d36
+  ide: ghcr.io/kiongahq/ide@sha256:0f1c6cf2fe9f97900b0cf546166a84f60f3a0952c9ebefbfa45c57597ab5b1e0
+  langflow: ghcr.io/kiongahq/langflow@sha256:9a908a62bf2f5f1e5625a3b458ba44012fd923c4e5d2c671c1045b311959cb4d
+  langflow-sidecar: ghcr.io/kiongahq/langflow-sidecar@sha256:d24b01392aa1a864e7206e8dc9ac33cb658f8a8116bca1d67c48b737f0646843
+  langflow-agent-runtime: ghcr.io/kiongahq/langflow-agent-runtime@sha256:8f57c137834508a4182f418db558b03658315b8877b816f48364b043bcba71d4
+  agent-runtime: ghcr.io/kiongahq/agent-runtime@sha256:f5b98ed93746bb714ac6826507c5e7e2cf1467a9adbb5292e68ac64d9a06e859
