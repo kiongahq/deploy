@@ -446,6 +446,35 @@ it while every ExternalSecret syncs again. It cannot pass until the operator con
 are in kiongahq/platform; until then, dispatch it with `platform_ref` set to their
 branch. Locally, `scripts/kind-ci-up.sh` does the same on Linux with Docker.
 
+### Verify a staged self-hosted release
+
+Use a clean staging cluster with the chart and image digests you intend to ship.
+Kind builds from source and does not validate registry access. Record the chart
+checksum, values revision and image digests before testing. With test identities
+and a project accessible to the administrator but not the user, run:
+
+```bash
+python3 scripts/verify-production.py --context staging \
+  --origin https://kionga.example.com \
+  --workspace-host https://user.workspaces.example.com \
+  --admin-token-file /secure/admin-token --user-token-file /secure/user-token \
+  --forbidden-project restricted-test --expect-monitoring --test-workspace-handoff
+```
+
+Replace the example origins with the control and provisioned workbench hosts.
+For `workspaceIngress.enabled=false`, replace `--workspace-host URL` with
+`--no-workspace-ingress` and omit `--test-workspace-handoff`. This keeps the
+control ingress, same-origin denial and workload isolation checks. Omit
+`--expect-monitoring` if monitoring is disabled. Handoff creates and revokes a
+test session. The verifier checks the served TLS certificates, not Secret data.
+It requires the current rollout to be available, not just the previous pods.
+
+Before admitting users, also verify sign-in through your identity provider,
+restore backups into an isolated environment, and rehearse rollback to your
+previous chart and image digests. Record the recovery time and repeat the
+acceptance checks after rollback. Do not run destructive recovery drills on a
+live installation.
+
 ## Documentation
 
 - Product documentation: [Install Kionga](https://kiongahq.github.io/docs/getting-started/installation/),
