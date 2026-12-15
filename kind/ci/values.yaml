@@ -71,7 +71,7 @@ networkPolicy:
     # and on 8443 the stand-in for huggingface.co and api.github.com
     # (kind/ci/fake-hubs.py, started by the transit step).
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kionga-data}}}]
-      ports: [{port: 5432}, {port: 5000}, {port: 9000}, {port: 8443}]
+      ports: [{port: 5432}, {port: 5000}, {port: 9000}, {port: 8443}, {port: 6379}, {port: 8082}]
     # The Kubernetes API: the kubernetes Service and the kind node network.
     - to: [{ipBlock: {cidr: 10.96.0.1/32}}, {ipBlock: {cidr: 172.16.0.0/12}}]
       ports: [{port: 443}, {port: 6443}]

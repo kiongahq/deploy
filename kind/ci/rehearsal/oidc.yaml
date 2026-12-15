@@ -1,0 +1,7 @@
+config:
+  KIONGA_SIGNUP: approval
+  KAFKA_REST_URL: http://kafka-rest.kionga-data.svc:8082
+  OIDC_ISSUER: https://dex.kionga-system.svc:5556
+  OIDC_AUTH_URL: https://127.0.0.1:15556/auth
+  OIDC_TOKEN_URL: https://dex.kionga-system.svc:5556/token
+  OIDC_JWKS_URL: https://dex.kionga-system.svc:5556/keys
