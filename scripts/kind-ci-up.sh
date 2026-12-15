@@ -153,6 +153,17 @@ seed_dir="$OUT/openbao-seed"
 find "$seed_dir" -type f -delete
 find "$seed_dir" -depth -type d -empty -delete
 
+if [[ ${REHEARSE:-false} == true ]]; then
+  step "Redis and Kafka REST for feature and worker readiness"
+  "${KUBECTL[@]}" apply -f "$ROOT/kind/ci/rehearsal/services.yaml"
+  "${KUBECTL[@]}" -n kionga-data rollout status deployment/rehearsal-data --timeout=5m
+  for resource in model agent tool connection workspace; do
+    "${KUBECTL[@]}" -n kionga-data exec deployment/rehearsal-data -c kafka -- \
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create --if-not-exists \
+      --partitions 2 --replication-factor 1 --topic "kionga.$resource.commands"
+  done
+fi
+
 step "Kionga chart"
 helm upgrade --install kionga "$chart" "${initial[@]}" --kube-context "$CONTEXT" --namespace kionga-system \
   -f "$ROOT/kind/ci/values.yaml" -f "$OUT/images.yaml" --set-file "secretStore.openbao.caBundle=$OUT/openbao-ca.crt" --timeout 10m

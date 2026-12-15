@@ -11,6 +11,25 @@ data=(kubectl --context "$context" -n kionga-data)
 opts=(--kube-context "$context" --namespace kionga-system)
 fixtures=kind/ci/rehearsal
 
+# A consistent logical dump of the test database, restored into a new database.
+# Compare the seeded rows byte-for-byte; do not overwrite any source table.
+"${data[@]}" exec -i deployment/postgres -- bash -se <<'POSTGRES'
+set -euo pipefail
+umask 077
+export PGUSER=kionga
+psql -X -v ON_ERROR_STOP=1 -d kionga -c 'CREATE TABLE rehearsal_probe AS SELECT i, md5(random()::text) AS value FROM generate_series(1,128) AS i'
+pg_dump -Fc -d kionga > /tmp/rehearsal.dump
+createdb rehearsal_restore
+pg_restore --exit-on-error --single-transaction -d rehearsal_restore /tmp/rehearsal.dump
+rows() { psql -X -v ON_ERROR_STOP=1 -At -d "$1" -c 'SELECT * FROM rehearsal_probe ORDER BY i'; }
+rows kionga >/tmp/source.rows
+rows rehearsal_restore >/tmp/restored.rows
+[[ $(wc -l </tmp/source.rows) == 128 ]]
+cmp /tmp/source.rows /tmp/restored.rows
+echo 'PASS PostgreSQL: full logical restore to rehearsal_restore; 128 matching probe rows'
+POSTGRES
+"${data[@]}" exec -i deployment/mlflow -- python - <"$fixtures/objects.py"
+
 # Password and hash never leave the runner and its isolated cluster.
 openssl rand -hex 18 >"$OUT/dex-password"
 python3 -c 'import bcrypt, sys; sys.stdout.buffer.write(bcrypt.hashpw(sys.stdin.buffer.read().strip(), bcrypt.gensalt()))' \
@@ -52,24 +71,6 @@ accept 1 0.2.2 "$previous"
 upgrade
 accept 2 0.2.3 "$current"
 
-# A consistent logical dump of the test database, restored into a new database.
-# Compare the seeded rows byte-for-byte; do not overwrite any source table.
-"${data[@]}" exec -i deployment/postgres -- bash -se <<'POSTGRES'
-set -euo pipefail
-umask 077
-export PGUSER=kionga
-psql -X -v ON_ERROR_STOP=1 -d kionga -c 'CREATE TABLE rehearsal_probe AS SELECT i, md5(random()::text) AS value FROM generate_series(1,128) AS i'
-pg_dump -Fc -d kionga > /tmp/rehearsal.dump
-createdb rehearsal_restore
-pg_restore --exit-on-error --single-transaction -d rehearsal_restore /tmp/rehearsal.dump
-rows() { psql -X -v ON_ERROR_STOP=1 -At -d "$1" -c 'SELECT * FROM rehearsal_probe ORDER BY i'; }
-rows kionga >/tmp/source.rows
-rows rehearsal_restore >/tmp/restored.rows
-[[ $(wc -l </tmp/source.rows) == 128 ]]
-cmp /tmp/source.rows /tmp/restored.rows
-echo 'PASS PostgreSQL: full logical restore to rehearsal_restore; 128 matching probe rows'
-POSTGRES
-"${data[@]}" exec -i deployment/mlflow -- python - <"$fixtures/objects.py"
 helm rollback kionga 1 "${opts[@]}" --wait --timeout 8m
 accept 3 0.2.2 "$previous"
 "${data[@]}" exec deployment/postgres -- bash -ec '
