@@ -6,6 +6,8 @@ on:
       - .github/workflows/release-rehearsal.yml
       - kind/ci/release/**
       - scripts/rehearse-release.sh
+      - scripts/kind-ci-up.sh
+      - kind/ci/rehearsal/**
       - tests/test_release_rehearsal.py
 permissions:
   contents: read
@@ -56,3 +58,67 @@ jobs:
             fi
           done
           exit "$failed"
+
+  stage:
+    needs: pull
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OUT: ${{ github.workspace }}/e2e-out
+      REHEARSE: "true"
+      PUBLISHED_IMAGES: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
+        with:
+          install_only: true
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with: {version: v3.21.0}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: {python-version: "3.11"}
+      - name: Prepare isolated release rehearsal
+        run: |
+          set -euo pipefail
+          if [[ -n "$(kind get clusters)" ]]; then echo 'Expected a clean runner'; exit 1; fi
+          python -m pip install bcrypt==4.3.0 requests==2.32.5 beautifulsoup4==4.14.3
+          mkdir -p "$OUT"
+          cd "$OUT"
+          for v in 0.2.2 0.2.3; do
+            curl -fsSL --retry 3 -O "https://github.com/kiongahq/deploy/releases/download/v$v/kionga-$v.tgz"
+          done
+          sha256sum -c <<'CHECKSUMS'
+          a07e9cd76b0753cc4f3f45196615f93dc30ed5a134eb0bfde54a273dfc406d90  kionga-0.2.2.tgz
+          40c8562144cb4581b3dd35f12b73c15ddad1a80e9aeb6fa8783b3a0e98b776bc  kionga-0.2.3.tgz
+          CHECKSUMS
+      - name: Authenticate for private image pulls in the disposable cluster
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/registry"
+          printf '%s' "$GH_TOKEN" | DOCKER_CONFIG="$RUNNER_TEMP/registry" docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Install from registry and test upgrades, SSO and recovery
+        run: |
+          set -euo pipefail
+          bash scripts/kind-ci-up.sh
+          bash scripts/rehearse-release.sh
+      - name: Exercise released workloads after rollback and re-upgrade
+        run: |
+          set -euo pipefail
+          agent_runtime=$(yq -r '.images."agent-runtime"' kind/ci/release/images.yaml)
+          python3 scripts/e2e-runtime.py --context kind-kionga-e2e --namespace kionga-workloads \
+            --base-domain apps.127.0.0.1.sslip.io --gateway-url https://kionga.127.0.0.1.sslip.io \
+            --ca-file "$OUT/ca.crt" --agent-image "$agent_runtime" --local-password-file "$OUT/local-password" \
+            --scale-down-seconds 30 --steps application,recovery,scale-up,function,function-schedule,agent,model,pipeline \
+            --report "$OUT/e2e-report.json"
+          python3 scripts/e2e-runtime.py --summarize "$OUT/e2e-report.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Report pod status on failure
+        if: failure()
+        run: kubectl --context kind-kionga-e2e get pods -A -o wide || true
+      - name: Clear temporary registry authentication
+        if: always()
+        run: docker --config "$RUNNER_TEMP/registry" logout ghcr.io

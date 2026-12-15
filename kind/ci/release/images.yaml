@@ -1,14 +1,14 @@
-# Staging only. Helm v0.2.3. Overlay after site-specific values.
-# platform v0.2.5 755a24226503e5e1066efaa966cc17315e3f56b7
+# Helm v0.2.3 staging overlay. Apply after your site-specific values.
+# platform v0.2.6 25f270d97d3cd1967401c5ee74be95fb453c8ab1
 # workspace v0.1.2 ffa5669ebe31595fc7957e9d652d1d2b45f05749
 # agent-runtime v0.2.1 57e4e61e9f0652e15a282aa19805d3d4e1443886
 # trace-proxy bf90f1ddd2cba291960cd6f8de251c9dd9d2f28e from CI run 43045375427, not a release
 images:
-  gateway: ghcr.io/kiongahq/gateway@sha256:a0fb6cc0810e59b4f6d9f8f4c86377218b1a3d63cfd6cccd772836a7891b34b2
-  operator: ghcr.io/kiongahq/operator@sha256:2786c811b6190a9881139c3a46728bc18e48478169cd04832c888dc8883fbac2
-  integration-worker: ghcr.io/kiongahq/integration-worker@sha256:9bb0f2717a39a1bfbd58157e1a30f4b00b6334a69e9e8557de63afcbf8128601
-  feature-gateway: ghcr.io/kiongahq/feature-gateway@sha256:f4972a76e9ce1add1a13a35e9c55f3d4dcfd22a47eef2252d1d068d504738ede
-  storage-proxy: ghcr.io/kiongahq/storage-proxy@sha256:0a2c4eda1b18c0cc724036cbdd9adc947a1e44bab0bcd3580d16c82d3dd944cc
+  gateway: ghcr.io/kiongahq/gateway@sha256:4bed67a9a3f90e7e559576a7d5e7d9a267bd706c47bae5252b4ea3c937f77c8f
+  operator: ghcr.io/kiongahq/operator@sha256:bd270dd6a4c86514606d1eb5b85b5cb2ba420470f9976a816eead7af9dc8044d
+  integration-worker: ghcr.io/kiongahq/integration-worker@sha256:05b648ec003740c46adc9175cba80dce87a8fcd28b908ce09338ca3bb63c69b5
+  feature-gateway: ghcr.io/kiongahq/feature-gateway@sha256:3113da27368f41da69cdace792aa01b10e8138089ed0c36080d2c1b2021ed4a1
+  storage-proxy: ghcr.io/kiongahq/storage-proxy@sha256:3441988f65c0ba63880d2a188db5cf5ad1904200305faf1254f1c7f39979698d
   trace-proxy: ghcr.io/kiongahq/trace-proxy@sha256:5abcbc774bc43a61eb47950dc9d3964e15205abe6047e34b949ed89c13564eff
   jupyter: ghcr.io/kiongahq/jupyter@sha256:ef17653760326f49083933dcf805f48da4a8d3ff82be9c9cb88febb3460b1d36
   ide: ghcr.io/kiongahq/ide@sha256:0f1c6cf2fe9f97900b0cf546166a84f60f3a0952c9ebefbfa45c57597ab5b1e0
