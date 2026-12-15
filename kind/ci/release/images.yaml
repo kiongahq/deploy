@@ -1,0 +1,18 @@
+# Staging only. Helm v0.2.3. Overlay after site-specific values.
+# platform v0.2.5 755a24226503e5e1066efaa966cc17315e3f56b7
+# workspace v0.1.2 ffa5669ebe31595fc7957e9d652d1d2b45f05749
+# agent-runtime v0.2.1 57e4e61e9f0652e15a282aa19805d3d4e1443886
+# trace-proxy bf90f1ddd2cba291960cd6f8de251c9dd9d2f28e from CI run 43045375427, not a release
+images:
+  gateway: ghcr.io/kiongahq/gateway@sha256:a0fb6cc0810e59b4f6d9f8f4c86377218b1a3d63cfd6cccd772836a7891b34b2
+  operator: ghcr.io/kiongahq/operator@sha256:2786c811b6190a9881139c3a46728bc18e48478169cd04832c888dc8883fbac2
+  integration-worker: ghcr.io/kiongahq/integration-worker@sha256:9bb0f2717a39a1bfbd58157e1a30f4b00b6334a69e9e8557de63afcbf8128601
+  feature-gateway: ghcr.io/kiongahq/feature-gateway@sha256:f4972a76e9ce1add1a13a35e9c55f3d4dcfd22a47eef2252d1d068d504738ede
+  storage-proxy: ghcr.io/kiongahq/storage-proxy@sha256:0a2c4eda1b18c0cc724036cbdd9adc947a1e44bab0bcd3580d16c82d3dd944cc
+  trace-proxy: ghcr.io/kiongahq/trace-proxy@sha256:5abcbc774bc43a61eb47950dc9d3964e15205abe6047e34b949ed89c13564eff
+  jupyter: ghcr.io/kiongahq/jupyter@sha256:ef17653760326f49083933dcf805f48da4a8d3ff82be9c9cb88febb3460b1d36
+  ide: ghcr.io/kiongahq/ide@sha256:0f1c6cf2fe9f97900b0cf546166a84f60f3a0952c9ebefbfa45c57597ab5b1e0
+  langflow: ghcr.io/kiongahq/langflow@sha256:9a908a62bf2f5f1e5625a3b458ba44012fd923c4e5d2c671c1045b311959cb4d
+  langflow-sidecar: ghcr.io/kiongahq/langflow-sidecar@sha256:d24b01392aa1a864e7206e8dc9ac33cb658f8a8116bca1d67c48b737f0646843
+  langflow-agent-runtime: ghcr.io/kiongahq/langflow-agent-runtime@sha256:8f57c137834508a4182f418db558b03658315b8877b816f48364b043bcba71d4
+  agent-runtime: ghcr.io/kiongahq/agent-runtime@sha256:f5b98ed93746bb714ac6826507c5e7e2cf1467a9adbb5292e68ac64d9a06e859
