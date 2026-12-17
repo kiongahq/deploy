@@ -128,7 +128,10 @@ older images it accepts a scoped training success event with an explicit warning
 if the runner emitted no logs. Use `REQUIRE_RUNNER_LOGS=1 make smoke` for the
 same strict checks as `make first-model`. To test a particular runner revision
 in an isolated CI stack, run the Pressure workflow with `pipeline_runner_sha`
-set to its 40-character commit ID. This also enables strict checks.
+set to its 40-character commit ID. This also enables strict checks. For a
+coordinated MLflow update, set `workspace_sha` to the corresponding workbench
+commit ID. Pressure checks that the tracking and serving image, training runner
+and workbench agree on MLflow before building.
 
 ### Network exposure
 
