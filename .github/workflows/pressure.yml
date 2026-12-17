@@ -12,6 +12,10 @@ on:
         description: Optional pipeline-runner commit to exercise with strict model log checks
         type: string
         required: false
+      workspace_sha:
+        description: Optional workspace commit to build with the requested training revision
+        type: string
+        required: false
   schedule:
     - cron: "0 3 * * *"
 
@@ -36,14 +40,13 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/workspace.sh
-      - name: Check out the requested training revision
-        if: inputs.pipeline_runner_sha != ''
+      - name: Check training revisions and MLflow compatibility
         env:
-          REVISION: ${{ inputs.pipeline_runner_sha }}
+          RUNNER_SHA: ${{ inputs.pipeline_runner_sha }}
+          WORKSPACE_SHA: ${{ inputs.workspace_sha }}
         run: |
-          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          git -C "$KIONGA_SRC/pipeline-runner" checkout --detach "$REVISION"
-          echo "REQUIRE_RUNNER_LOGS=1" >> "$GITHUB_ENV"
+          bash scripts/pressure-revisions.sh
+          if [[ -n "$RUNNER_SHA" ]]; then echo "REQUIRE_RUNNER_LOGS=1" >> "$GITHUB_ENV"; fi
       - name: Generate trace proxy, model reader and blog media keys for this run
         run: |
           key="$(openssl rand -hex 32)"
@@ -83,14 +86,13 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/workspace.sh
-      - name: Check out the requested training revision
-        if: inputs.pipeline_runner_sha != ''
+      - name: Check training revisions and MLflow compatibility
         env:
-          REVISION: ${{ inputs.pipeline_runner_sha }}
+          RUNNER_SHA: ${{ inputs.pipeline_runner_sha }}
+          WORKSPACE_SHA: ${{ inputs.workspace_sha }}
         run: |
-          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          git -C "$KIONGA_SRC/pipeline-runner" checkout --detach "$REVISION"
-          echo "REQUIRE_RUNNER_LOGS=1" >> "$GITHUB_ENV"
+          bash scripts/pressure-revisions.sh
+          if [[ -n "$RUNNER_SHA" ]]; then echo "REQUIRE_RUNNER_LOGS=1" >> "$GITHUB_ENV"; fi
       - name: Generate trace proxy, model reader and blog media keys for this run
         run: |
           key="$(openssl rand -hex 32)"
