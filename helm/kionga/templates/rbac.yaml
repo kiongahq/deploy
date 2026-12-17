@@ -162,26 +162,31 @@ subjects:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ .Release.Name }}-leader}
 {{- if .Values.pipelineExecutor.kubernetes }}
 ---
+{{- $namespace := .Values.pipelineExecutor.namespace }}
+{{- $reserved := list "default" .Release.Namespace .Values.workspaceNamespace .Values.sandbox.namespace .Values.ingress.controllerNamespace .Values.monitoring.namespace .Values.keda.namespace }}
+{{- if or (not (kindIs "string" $namespace)) (gt (len $namespace) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $namespace)) (hasPrefix "kube-" $namespace) (has $namespace $reserved) }}
+{{- fail "pipelineExecutor.namespace must name a dedicated namespace separate from the control plane, workspaces, sandboxes and infrastructure" }}
+{{- end }}
 # Lets the gateway run pipeline nodes as Jobs in one dedicated namespace and
 # read the Pods and Events it reports. Nothing cluster-wide.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ .Release.Name }}-pipeline-executor
-  namespace: {{ .Values.pipelineExecutor.namespace }}
+  namespace: {{ $namespace | quote }}
 rules:
   - apiGroups: [batch]
-    resources: [jobs, jobs/status]
-    verbs: [get, list, watch, create, delete]
+    resources: [jobs]
+    verbs: [get, create, delete]
   - apiGroups: [""]
     resources: [pods, events]
-    verbs: [get, list, watch]
+    verbs: [list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ .Release.Name }}-pipeline-executor
-  namespace: {{ .Values.pipelineExecutor.namespace }}
+  namespace: {{ $namespace | quote }}
 subjects:
   - {kind: ServiceAccount, name: {{ .Release.Name }}-gateway, namespace: {{ .Release.Namespace }}}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ .Release.Name }}-pipeline-executor}

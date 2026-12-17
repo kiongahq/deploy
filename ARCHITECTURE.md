@@ -156,3 +156,68 @@ lives in `scripts/workspace.sh`; the organization's full list is `repos.txt` in
   nightly. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Documentation.** Operator-facing behavior is documented in the product
   documentation under Deploy and operate; keep it in step with this repository.
+
+## Running pipeline Jobs on Kubernetes
+
+Compose is a trusted, single-operator environment. Pipeline and serving
+managers hold the engine socket and internal services share credentials.
+Restricting published ports does not isolate mutually untrusted code.
+
+The chart gives control components separate ServiceAccounts. Only the
+gateway, operator and integration worker among the six core Deployments
+automount API credentials. The gateway, feature gateway and storage proxy
+still consume the shared internal token. A ServiceAccount per component
+does not give each request, project or Job its own identity.
+
+Before enabling `pipelineExecutor.kubernetes` or upgrading an enabled install:
+
+1. Pre-create a dedicated namespace. Keep Secrets, privileged ServiceAccounts
+   and other workloads out. The gateway can create Jobs there, which can
+   confer indirect access to namespace credentials even without Secret RBAC.
+   Set a ResourceQuota and the label
+   `pod-security.kubernetes.io/enforce=restricted`. Live Helm preflight checks
+   the namespace and label. Offline rendering only validates its name.
+2. Use a CNI that enforces NetworkPolicy. With `networkPolicy.enabled` the
+   chart selects Pods labelled `app.kubernetes.io/managed-by=kionga` in
+   that namespace and allows no ingress or egress by default. Before upgrading,
+   add separate allow policies for necessary peers and ports, including DNS
+   if needed. Audit all existing policies because their allowances add up.
+   With chart policies disabled, supply the entire boundary yourself.
+3. Verify a Job can run offline, cannot reach another project's Pod or
+   the Kubernetes API, and can reach only approved dependencies. Check
+   effective gateway permissions, including grants outside the chart.
+   This Role grants create/get/delete for Jobs and list for Pods and Events.
+   The executor disables automatic ServiceAccount token mounting on Jobs.
+
+All projects share this namespace. Project labels support policy selection.
+They do not authenticate callers. For mutually untrusted tenants, provide
+separate trust domains, enforce image and admission policy, and assess
+runtime isolation before admitting workloads.
+
+## PostgreSQL restore evidence
+
+For a local drill, put PostgreSQL server tools including `pg_config` on PATH
+and set `KIONGA_SRC` to the parent of a platform checkout. Run as an ordinary
+user.
+
+```sh
+KIONGA_REQUIRE_POSTGRES_DRILL=1 python3 -m pytest -q tests/test_postgres_recovery.py
+```
+
+The test initializes a temporary server on a private Unix socket, loads the
+initial platform migration and writes two synthetic tenants with the same
+resource ID. It runs `pg_dump -Fc`, restores into a fresh database, and tests
+the result as a role without superuser or row security bypass. It also
+proves that the check fails on the source or with extra read or write access.
+No running database or backup credentials are needed.
+
+The isolated Kind release rehearsal runs the same probes against the
+gateway's migrated schema, alongside the 128-row comparison and object
+digest check. The summary records elapsed dump, restore and probe time.
+Use separate staging restores of your own backups to measure actual
+recovery time and data loss. Include the credential key or OpenBao snapshot
+and unseal material, artifact versions, workspace volumes and engine state.
+Verify identity, restored encrypted credentials and job reconciliation.
+This drill verifies PostgreSQL tenant filtering under the supplied tenant
+setting. It does not authenticate that setting or prove point-in-time
+recovery, storage recovery or production access controls.

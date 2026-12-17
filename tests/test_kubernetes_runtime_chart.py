@@ -546,3 +546,33 @@ def test_static_operator_rbac_matches_the_chart(tmp_path):
     chart = find(render_chart(tmp_path, **ON), "Role", "kionga-operator", "kionga-workloads")
     missing = grants(chart) - grants(static)
     assert not missing, sorted(missing)
+
+
+@pytest.mark.parametrize("namespace", ["", "default", "kube-system", "kionga-system", "kionga-workloads",
+                                        "kionga-sandboxes", "not-a-name ", "a" * 64])
+def test_pipeline_jobs_need_a_dedicated_namespace(tmp_path, namespace):
+    result = render_raw(tmp_path, pipelineExecutor={"kubernetes": True, "namespace": namespace})
+    assert result.returncode != 0
+    assert "pipelineExecutor.namespace" in result.stderr
+
+
+def test_pipeline_job_network_boundary(tmp_path):
+    name = "kionga-pipeline-isolation"
+    assert all(d["metadata"]["name"] != name for d in render_chart(tmp_path))
+    docs = render_chart(tmp_path, pipelineExecutor={"kubernetes": True, "namespace": "tenant-jobs"})
+    policy = find(docs, "NetworkPolicy", name, "tenant-jobs")
+    assert policy["spec"] == {
+        "podSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "kionga"}},
+        "policyTypes": ["Ingress", "Egress"],
+    }
+
+
+def test_only_api_clients_receive_automatic_service_account_tokens(tmp_path):
+    docs = render_chart(tmp_path)
+    for workload in (d for d in docs if d["kind"] == "Deployment"):
+        name = workload["metadata"]["name"]
+        assert workload["spec"]["template"]["spec"]["serviceAccountName"] == name
+        account = find(docs, "ServiceAccount", name)
+        assert account["automountServiceAccountToken"] is (name in {
+            "kionga-operator", "kionga-integration-worker", "kionga-gateway"
+        })
