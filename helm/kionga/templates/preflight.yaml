@@ -10,6 +10,16 @@ preflight.enforceOffline is set, in which case the API groups come from
 {{- $live := not (empty (lookup "v1" "Namespace" "" "kube-system")) }}
 {{- if and $p.enabled (or $live $p.enforceOffline) }}
 {{- $install := "Install the prerequisites with helm/prerequisites/install.sh (see helm/prerequisites/README.md), or turn the feature off." }}
+{{- if and $live .Values.pipelineExecutor.kubernetes }}
+{{- $namespace := .Values.pipelineExecutor.namespace }}
+{{- $target := lookup "v1" "Namespace" "" $namespace }}
+{{- if empty $target }}
+{{- fail (printf "preflight: create the dedicated pipelineExecutor.namespace %s with restricted Pod Security and quotas before enabling Jobs" $namespace) }}
+{{- end }}
+{{- if ne (dig "metadata" "labels" "pod-security.kubernetes.io/enforce" "" $target) "restricted" }}
+{{- fail (printf "preflight: pipelineExecutor.namespace %s needs the pod-security.kubernetes.io/enforce=restricted label" $namespace) }}
+{{- end }}
+{{- end }}
 {{- $required := list }}
 {{- if not .Values.crds.install }}
 {{- range $kind := list "KiongaAgent" "KiongaWorkspace" "KiongaModelPromotion" "KiongaTool" "KiongaConnection" "KiongaApplication" "KiongaFunction" "KiongaModelDeployment" }}
