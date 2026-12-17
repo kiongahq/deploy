@@ -268,8 +268,8 @@ def test_kubernetes_pipeline_executor_is_opt_in_and_namespaced(tmp_path):
     assert roles[0]["metadata"]["namespace"] == "kionga-runs"
     granted = {(res, verb) for rule in roles[0]["rules"] for res in rule["resources"]
                for verb in rule["verbs"]}
-    assert ("jobs", "create") in granted and ("jobs", "delete") in granted
-    assert {verb for res, verb in granted if res in {"pods", "events"}} == {"get", "list", "watch"}
+    assert granted == {("jobs", "create"), ("jobs", "get"), ("jobs", "delete"),
+                       ("pods", "list"), ("events", "list")}
     assert not any(res in {"secrets", "pods/exec"} for res, _ in granted)
     binding = next(d for d in docs if d["kind"] == "RoleBinding"
                    and d["metadata"]["name"].endswith("pipeline-executor"))
