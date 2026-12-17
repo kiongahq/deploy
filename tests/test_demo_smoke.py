@@ -19,11 +19,22 @@ ROOT = Path(__file__).resolve().parents[1]
 
 GET_ROUTES = {
     "/api/v1/health": {"status": "ok"},
-    "/api/v1/pipelines/runs/run-1": {"status": "succeeded", "engine_run_id": "engine-1"},
-    "/api/v1/models": {"items": [{"id": "model-1", "name": "churn-classifier"}]},
+    "/api/health": True,
+    "/health": "OK",
+    "/healthz": {"status": "ok"},
+    "/api/v1/pipelines/runs/run-1": {
+        "status": "succeeded", "engine_run_id": "engine-1", "project_id": "project-1", "id": "run-1",
+        "name": "training-pipeline", "steps": [{"name": name, "status": "succeeded"}
+                                             for name in ["validate-data", "train-model", "evaluate", "register-model"]]},
+    "/api/v1/logs": {"items": [
+        {"run_id": "run-1", "project_id": "project-1", "node": "train-model", "source": "runner",
+         "message": "Fitted LogisticRegression"},
+        {"run_id": "run-1", "project_id": "project-1", "node": "register-model", "source": "runner",
+         "message": "Registered churn-classifier version=2 model_id=model-1"}]},
+    "/api/v1/models": {"items": [{"id": "old", "name": "churn-classifier", "project_id": "other"}]},
     "/api/v1/tools": {"items": []},
     "/api/v1/features": {"total": 2},
-    "/api/v1/storage/buckets": {"buckets": ["a", "b", "c", "d"]},
+    "/api/v1/storage/buckets": {"buckets": [{"name": name} for name in ("kionga-models", "b", "c", "d")]},
     "/api/v1/storage/objects": {"objects": ["customer_profile/part-0"]},
     "/api/v1/prompts": {"configured": True},
     "/api/v1/functions": {"configured": True},
@@ -34,10 +45,15 @@ POST_ROUTES = {
     "/api/v1/tools": {"id": "tool-1"},
     "/api/v1/agents": {"id": "agent-1"},
     "/api/v1/agents/agent-1/invoke": {"reply": "Invoices are issued monthly."},
-    "/api/v1/models/model-1/deploy": {"endpoint_url": "http://serving.invalid/churn"},
+    "/api/v1/models/model-1/deploy": {"endpoint_url": "http://serving.invalid/churn",
+                                         "deployment_status": "serving", "id": "model-1"},
     "/api/v1/models/model-1/predict": {"predictions": [0]},
     "/get-online-features": {"results": [{"values": {"plan": "pro"}}]},
 }
+
+
+REGISTERED = {"id": "model-1", "name": "churn-classifier", "project_id": "project-1", "version": "2",
+              "gate_status": "passed", "metrics": {"accuracy": 0.98}, "artifact_uri": "models:/m-1"}
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -63,7 +79,11 @@ class Gateway(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/api/v1/agents/agent-1/sessions":
             return self.reply(200, {"items": [{"id": sid, "turns": 1} for sid in Gateway.sessions]})
+        if path in ("/api/health", "/health", "/healthz") and ("Authorization" in self.headers or "Cookie" in self.headers):
+            return self.reply(403, {})
         body = GET_ROUTES.get(path)
+        if path == "/api/v1/models" and any(p == "/api/v1/pipelines/submit" for p, _ in Gateway.bodies):
+            body = {"items": body["items"] + [REGISTERED]}
         self.reply(200, body) if body is not None else self.reply(404, {"error": "not_found"})
 
     def do_POST(self):
@@ -187,7 +207,7 @@ def json_declared(value, length):
     return media == "application/json"
 
 
-def run_smoke(tmp_path, **extra_env):
+def run_smoke(tmp_path, *args, **extra_env):
     Gateway.seen = []
     Gateway.bodies = []
     Gateway.sessions = []
@@ -198,15 +218,17 @@ def run_smoke(tmp_path, **extra_env):
     # of touching a real engine, and a sleep that returns at once, so the serving
     # cold-start and session waits cost nothing.
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(parents=True)
     for name in ("docker", "sleep"):
         (bin_dir / name).write_text("#!/bin/sh\nexit %d\n" % (1 if name == "docker" else 0))
         (bin_dir / name).chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k not in {"KIONGA_TOKEN", "KIONGA_SECRETS"}}
     env.update(GATEWAY=url, FEATURES=url, KIONGA_ENGINE="docker", PATH=f"{bin_dir}:{env['PATH']}")
+    port = str(server.server_address[1])
+    env.update(PREFECT_PORT=port, MLFLOW_PORT=port, SERVING_MANAGER_PORT=port)
     env.update(extra_env)
     try:
-        result = subprocess.run(["bash", str(ROOT / "scripts/demo-smoke.sh")], env=env,
+        result = subprocess.run(["bash", str(ROOT / "scripts/demo-smoke.sh"), *args], env=env,
                                 capture_output=True, text=True, timeout=60)
     finally:
         server.shutdown()
@@ -261,3 +283,71 @@ def test_an_llm_backend_with_json_characters_still_sends_valid_json(tmp_path):
 ])
 def test_the_stub_applies_the_gateways_json_rule(value, length, accepted):
     assert json_declared(value, length) is accepted
+
+def test_preflight_never_submits_or_deploys(tmp_path):
+    code, output = run_smoke(tmp_path, "--preflight", KIONGA_TOKEN="stub")
+    assert code == 0 and "storage-proxy" in output, output
+    assert all(entry[0] == "GET" for entry in Gateway.seen)
+
+
+def test_first_model_requires_this_runs_evidence_and_prediction(tmp_path):
+    code, output = run_smoke(tmp_path, "--first-model")
+    assert code == 0 and "live prediction for model-1: 0" in output, output
+    assert "accuracy=0.98" in output and "engine-1" in output
+    assert not any(path.startswith("/api/v1/agents") for path, _ in Gateway.bodies)
+
+
+@pytest.mark.parametrize(("path", "body", "hint"), [
+    ("storage/buckets", None, "STORAGE_PROXY_URL"),
+    ("storage/buckets", {"buckets": []}, "objectstore-init"),
+    ("models", {"items": [{"name": "churn-classifier", "endpoint_url": "http://existing"}]}, "isolated"),
+    ("pipelines/runs/run-1", {"engine_run_id": ""}, "Missing Prefect"),
+    ("pipelines/runs/run-1", {"status": "failed"}, "failed steps"),
+    ("pipelines/runs/run-1", {"project_id": "unrelated"}, "submission"),
+    ("pipelines/runs/run-1", {"steps": []}, "validation"),
+    ("logs", {"items": []}, "train-model"),
+    ("logs", {"items": [GET_ROUTES["/api/v1/logs"]["items"][0]]}, "register-model"),
+    ("logs", {"items": [dict(entry, run_id="old") for entry in GET_ROUTES["/api/v1/logs"]["items"]]}, "train-model"),
+])
+def test_preconditions_block_deployment(tmp_path, monkeypatch, path, body, hint):
+    key = "/api/v1/" + path
+    if body is not None:
+        body = {**GET_ROUTES[key], **body}
+    monkeypatch.setitem(GET_ROUTES, key, body)
+    code, output = run_smoke(tmp_path, "--first-model")
+    assert code and hint in output, output
+    assert not any(p.endswith("/deploy") for p, _ in Gateway.bodies)
+    if path in ("storage/buckets", "models"):
+        assert not Gateway.bodies
+
+
+@pytest.mark.parametrize("property,value", [("project_id", "other"), ("gate_status", "failed"),
+                                             ("artifact_uri", "models:/churn-classifier/latest"), ("metrics", {})])
+def test_stale_or_unusable_registry_entries_fail_before_deploy(tmp_path, monkeypatch, property, value):
+    monkeypatch.setitem(REGISTERED, property, value)
+    code, output = run_smoke(tmp_path, "--first-model")
+    assert code and not any(p.endswith("/deploy") for p, _ in Gateway.bodies), output
+
+
+@pytest.mark.parametrize("value", [[], [True], [1, 0], "predictions", [2]])
+def test_prediction_requires_one_real_binary_result(tmp_path, monkeypatch, value):
+    monkeypatch.setitem(POST_ROUTES["/api/v1/models/model-1/predict"], "predictions", value)
+    code, output = run_smoke(tmp_path, "--first-model")
+    assert code and "binary classification" in output, output
+
+
+def test_legacy_smoke_explicitly_distinguishes_step_events(tmp_path, monkeypatch):
+    monkeypatch.setitem(GET_ROUTES, "/api/v1/logs", {"items": [
+        {"run_id": "run-1", "project_id": "project-1", "node": "train-model", "source": "platform",
+         "message": "train-model → succeeded", "context": {"status": "succeeded"}}]})
+    code, output = run_smoke(tmp_path, REQUIRE_RUNNER_LOGS="0")
+    assert code == 0 and "Legacy runner" in output, output
+    code, output = run_smoke(tmp_path / "strict", REQUIRE_RUNNER_LOGS="1")
+    assert code and "No train-model runner output" in output, output
+
+
+def test_failed_deployment_never_predicts(tmp_path, monkeypatch):
+    monkeypatch.setitem(POST_ROUTES["/api/v1/models/model-1/deploy"], "deployment_status", "failed")
+    code, output = run_smoke(tmp_path, "--first-model")
+    assert code and "live serving endpoint" in output, output
+    assert not any(p.endswith("/predict") for p, _ in Gateway.bodies)

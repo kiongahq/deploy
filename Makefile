@@ -1,7 +1,7 @@
 # Run Kionga: the local stack from sibling checkouts, a single VM, or Kubernetes.
 .PHONY: workspace workspace-pull test local local-up local-start local-build-up local-rebuild local-down local-status local-logs \
         ide-up ide-agents-up ide-down langflow-up langflow-down public-up public-down kind-up k8s-tools test-e2e-kind \
-        test-load test-stress smoke sandbox-runtime-install sandbox-runtime-verify \
+        test-load test-stress smoke preflight first-model sandbox-runtime-install sandbox-runtime-verify \
         k8s-prerequisites support-bundle test-e2e-runtime
 
 COMPOSE := bash scripts/container.sh compose -f compose.yaml
@@ -56,8 +56,14 @@ langflow-down:              ## stop Langflow but keep its flow data volume
 sso-reload:                ## re-render Dex after changing KIONGA_*_CLIENT_ID/SECRET in .env (the login page follows)
 	$(COMPOSE) up -d --force-recreate --wait dex
 
+preflight:                 ## check the running Compose training stack before submitting
+	bash scripts/demo-smoke.sh --preflight
+
+first-model:               ## train, verify runner output and serve a fresh Compose model
+	bash scripts/demo-smoke.sh --first-model
+
 smoke:                     ## end-to-end smoke test against a running stack
-	GATEWAY=$${GATEWAY:-http://localhost:8080} bash scripts/demo-smoke.sh
+	bash scripts/demo-smoke.sh
 
 sandbox-runtime-install:   ## optional, Linux host, as root: install gVisor (runsc) and register it with Docker
 	bash scripts/install-runsc.sh
