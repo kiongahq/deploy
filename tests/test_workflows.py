@@ -62,3 +62,16 @@ def test_the_configure_policy_lane_runs_against_the_pinned_openbao_and_cannot_sk
     for step in job["steps"]:
         if "uses" in step:
             assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", step["uses"]), step["uses"]
+
+
+def test_pressure_can_validate_an_exact_runner_revision_with_strict_training_evidence():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pressure.yml").read_text())
+    for name in ("stack", "build"):
+        steps = workflow["jobs"][name]["steps"]
+        pin = next(step for step in steps if "REVISION" in step.get("env", {}))
+        assert pin["env"]["REVISION"] == "${{ inputs.pipeline_runner_sha }}"
+        assert pin["if"] == "inputs.pipeline_runner_sha != ''"
+        script = pin["run"]
+        assert script.index("^[0-9a-f]{40}$ ]] || exit 1") < script.index('checkout --detach "$REVISION"')
+        assert 'echo "REQUIRE_RUNNER_LOGS=1" >> "$GITHUB_ENV"' in script
+        assert steps.index(pin) < next(i for i, step in enumerate(steps) if "docker compose" in step.get("run", ""))
