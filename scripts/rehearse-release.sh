@@ -13,6 +13,8 @@ fixtures=kind/ci/rehearsal
 
 # A consistent logical dump of the test database, restored into a new database.
 # Compare the seeded rows byte-for-byte; do not overwrite any source table.
+"${data[@]}" exec -i deployment/postgres -- psql -X -U kionga -v ON_ERROR_STOP=1 -d kionga <"$fixtures/seed-tenants.sql"
+restore_start=$SECONDS
 "${data[@]}" exec -i deployment/postgres -- bash -se <<'POSTGRES'
 set -euo pipefail
 umask 077
@@ -28,6 +30,8 @@ rows rehearsal_restore >/tmp/restored.rows
 cmp /tmp/source.rows /tmp/restored.rows
 echo 'PASS PostgreSQL: full logical restore to rehearsal_restore; 128 matching probe rows'
 POSTGRES
+"${data[@]}" exec -i deployment/postgres -- psql -X -U kionga -v ON_ERROR_STOP=1 -d rehearsal_restore <"$fixtures/check-tenants.sql"
+echo "PASS PostgreSQL dump, restore and tenant checks in $((SECONDS - restore_start))s" | tee -a "$GITHUB_STEP_SUMMARY"
 "${data[@]}" exec -i deployment/mlflow -- python - <"$fixtures/objects.py"
 
 # Password and hash never leave the runner and its isolated cluster.

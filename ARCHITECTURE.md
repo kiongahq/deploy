@@ -193,3 +193,31 @@ All projects share this namespace. Project labels support policy selection.
 They do not authenticate callers. For mutually untrusted tenants, provide
 separate trust domains, enforce image and admission policy, and assess
 runtime isolation before admitting workloads.
+
+## PostgreSQL restore evidence
+
+For a local drill, put PostgreSQL server tools including `pg_config` on PATH
+and set `KIONGA_SRC` to the parent of a platform checkout. Run as an ordinary
+user.
+
+```sh
+KIONGA_REQUIRE_POSTGRES_DRILL=1 python3 -m pytest -q tests/test_postgres_recovery.py
+```
+
+The test initializes a temporary server on a private Unix socket, loads the
+initial platform migration and writes two synthetic tenants with the same
+resource ID. It runs `pg_dump -Fc`, restores into a fresh database, and tests
+the result as a role without superuser or row security bypass. It also
+proves that the check fails on the source or with extra read or write access.
+No running database or backup credentials are needed.
+
+The isolated Kind release rehearsal runs the same probes against the
+gateway's migrated schema, alongside the 128-row comparison and object
+digest check. The summary records elapsed dump, restore and probe time.
+Use separate staging restores of your own backups to measure actual
+recovery time and data loss. Include the credential key or OpenBao snapshot
+and unseal material, artifact versions, workspace volumes and engine state.
+Verify identity, restored encrypted credentials and job reconciliation.
+This drill verifies PostgreSQL tenant filtering under the supplied tenant
+setting. It does not authenticate that setting or prove point-in-time
+recovery, storage recovery or production access controls.
