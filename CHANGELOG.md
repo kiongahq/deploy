@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.4](https://github.com/kiongahq/deploy/compare/v0.2.3...v0.2.4) (2026-12-18)
+
+
+### Fixes
+
+* **compose:** verify a new training run through its first prediction ([534edf1](https://github.com/kiongahq/deploy/commit/534edf17f2570a592d2f72c9dcafd5769c204a00))
+* **helm:** isolate pipeline jobs and limit gateway permissions ([0b5f96f](https://github.com/kiongahq/deploy/commit/0b5f96f546912d0f72af12056c3a2ef88a37b391))
+* **mlflow:** align tracking and serving on 3.18.0 and verify image pins ([281fc85](https://github.com/kiongahq/deploy/commit/281fc85f101ee3fe1c5088afc0891e20393b813b))
+
 ## [0.2.3](https://github.com/kiongahq/deploy/compare/v0.2.2...v0.2.3) (2026-12-15)
 
 
