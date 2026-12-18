@@ -10,17 +10,37 @@
 # browsing, real-time fraud scoring, prompt/functions surfaces.
 set -uo pipefail
 
-GATEWAY="${GATEWAY:-http://localhost:8080}"
+mode="${1:---smoke}"
+case "$mode" in --preflight|--first-model|--smoke) ;; *) echo 'Expected --preflight, --first-model or --smoke' >&2; exit 2 ;; esac
+root="$(cd "$(dirname "$0")/.." && pwd)"
+for tool in curl python3; do
+  command -v "$tool" >/dev/null || { echo "Install $tool before running the Compose checks." >&2; exit 1; }
+done
+# Read only numeric port assignments. Never execute the contents of an env file.
+port() {
+  local value="${!1:-}" file
+  for file in "$root/.local-state/ports.env" "$root/.env"; do
+    if [[ -z "$value" && -f "$file" ]]; then
+      value=$(sed -n "s/^$1=\([0-9][0-9]*\)$/\1/p" "$file" | tail -1)
+    fi
+  done
+  printf '%s' "${value:-$2}"
+}
+export GATEWAY="${GATEWAY:-http://127.0.0.1:$(port GATEWAY_PORT 8080)}"
+export PREFECT_PORT="$(port PREFECT_PORT 4200)"
+export MLFLOW_PORT="$(port MLFLOW_PORT 15000)"
+export SERVING_MANAGER_PORT="$(port SERVING_MANAGER_PORT 8085)"
+
 gateway_auth=()
 if [[ -n "${KIONGA_TOKEN:-}" ]]; then
   gateway_auth=(-H "Authorization: Bearer ${KIONGA_TOKEN}")
 else
-  login_cookie="$(command curl -sS -D - -o /dev/null \
+  login_cookie="$(command curl -sS --max-time 10 -D - -o /dev/null \
     --data-urlencode "username=${KIONGA_LOCAL_USERNAME:-admin}" \
     --data-urlencode "password=${KIONGA_LOCAL_PASSWORD:-kionga-local}" \
     "$GATEWAY/auth/local/login" | tr -d '\r' | awk 'tolower($1)=="set-cookie:" {print $2}' | cut -d';' -f1)"
   if [[ -z "$login_cookie" ]]; then
-    printf 'Sign-in failed. Set KIONGA_TOKEN to a scoped API key, or supply the local login credentials.\n' >&2
+    printf 'Sign-in failed. Verify GATEWAY points to the running Compose gateway. Set KIONGA_TOKEN to a scoped API key, or supply the local login credentials.\n' >&2
     exit 1
   fi
   gateway_auth=(-H "Cookie: $login_cookie")
@@ -38,7 +58,7 @@ curl() {
   done
   command curl "$@"
 }
-FEATURES="${FEATURES:-http://localhost:8083}"
+FEATURES="${FEATURES:-http://127.0.0.1:$(port FEATURE_GATEWAY_PORT 8083)}"
 PASS=0; FAIL=0; SKIP=0
 
 say()  { printf '%s\n' "$*"; }
@@ -49,51 +69,10 @@ skip() { SKIP=$((SKIP+1)); say "  - $* (skipped)"; }
 jqget() { python3 -c "import sys,json;d=json.load(sys.stdin);print(eval(sys.argv[1]))" "$1" 2>/dev/null; }
 jsonstr() { python3 -c "import sys,json;print(json.dumps(sys.argv[1]))" "$1"; }
 
-say "== 1. control plane"
-health=$(curl -sf "$GATEWAY/api/v1/health" | jqget "d['status']")
-[[ "$health" == "ok" ]] && ok "gateway healthy" || bad "gateway health ($health)"
-
-say "== 2. project"
-project_id=$(curl -sf -X POST "$GATEWAY/api/v1/projects" \
-  -d "{\"name\":\"smoke-$(date +%s)\",\"template\":\"tabular-classification\"}" | jqget "d['id']")
-[[ -n "$project_id" ]] && ok "project created ($project_id)" || bad "project creation"
-
-say "== 3. real pipeline execution"
-run_id=$(curl -sf -X POST "$GATEWAY/api/v1/pipelines/submit" \
-  -d "{\"project_id\":\"$project_id\",\"name\":\"training-pipeline\"}" | jqget "d['id']")
-if [[ -z "$run_id" ]]; then
-  bad "pipeline submission"
-else
-  ok "run submitted ($run_id)"
-  status="queued"
-  for _ in $(seq 1 60); do
-    status=$(curl -sf "$GATEWAY/api/v1/pipelines/runs/$run_id" | jqget "d['status']")
-    [[ "$status" == "succeeded" || "$status" == "failed" ]] && break
-    sleep 3
-  done
-  engine=$(curl -sf "$GATEWAY/api/v1/pipelines/runs/$run_id" | jqget "d.get('engine_run_id','')")
-  [[ -n "$engine" ]] && ok "engine run linked ($engine)" || bad "no engine run id (Prefect not wired?)"
-  [[ "$status" == "succeeded" ]] && ok "pipeline executed to success" || bad "pipeline status: $status"
-fi
-
-say "== 4. model registry + live serving"
-model_id=$(curl -sf "$GATEWAY/api/v1/models" | jqget "next((i['id'] for i in d['items'] if i['name']=='churn-classifier'),'')")
-if [[ -z "$model_id" ]]; then
-  bad "churn-classifier not registered by the pipeline"
-else
-  ok "model registered ($model_id)"
-  deploy=$(curl -s -X POST "$GATEWAY/api/v1/models/$model_id/deploy" -d '{"canary_weight":0}')
-  endpoint=$(echo "$deploy" | jqget "d.get('endpoint_url','')")
-  if [[ "$endpoint" == http* ]]; then
-    ok "live endpoint ($endpoint)"
-    sleep 20  # mlflow serve cold start
-    prediction=$(curl -s -X POST "$GATEWAY/api/v1/models/$model_id/predict" \
-      -d '{"inputs": [[0.1,-1.2,0.5,2.0,0.3,-0.7,1.1,0.0,-0.4,0.9,-1.5,0.2]]}')
-    echo "$prediction" | grep -q "predictions" && ok "live prediction: $prediction" || bad "prediction failed: $prediction"
-  else
-    bad "deploy did not produce a live endpoint: $deploy"
-  fi
-fi
+say "== Compose training and serving checks"
+project_id=$(GATEWAY_AUTH="${gateway_auth[1]}" python3 "$root/scripts/first_model.py" "$mode") || exit 1
+ok "Compose checks passed"
+[[ "$mode" == "--smoke" ]] || exit 0
 
 say "== 5. agent lifecycle"
 registered_tools=$(curl -sf "$GATEWAY/api/v1/tools")

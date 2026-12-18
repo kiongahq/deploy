@@ -80,6 +80,59 @@ targets: `make local-status`, `make local-logs`, `make local-down`, `make ide-up
 (browser IDE), `make workspace-pull` (update clean checkouts) and `make smoke`
 (end-to-end check against the running stack).
 
+### Verify the first model on Compose
+
+Use a dedicated, freshly started local Compose stack with curl, Python 3.11
+and a local administrator who can see all projects. A standalone gateway
+can display sample runs without a runner, logs, an artifact or a server.
+Start with the checks that sign in and read status without submitting work.
+
+```bash
+make preflight
+```
+
+The checks use the local sign-in above. Export `KIONGA_LOCAL_USERNAME` and
+`KIONGA_LOCAL_PASSWORD` for another local account or `KIONGA_TOKEN` for an API
+key with equivalent access. Never send credentials to an untrusted gateway.
+The script reads numeric port settings from the shell, then
+`.local-state/ports.env`, then `.env`. Use `GATEWAY` to override the gateway URL.
+It checks storage through that gateway and contacts the other services on
+127.0.0.1 without credentials.
+
+| Failure | Where to look |
+| --- | --- |
+| Gateway or sign-in | Check the URL printed by startup and `GATEWAY_PORT`. A different process may own port 8080. |
+| Storage or missing kionga-models | Check `make local-status`, objectstore-init, objectstore and storage-proxy. In Compose the gateway uses `http://storage-proxy:8084`. A refusal at localhost:8084 alone cannot identify the cause. |
+| Prefect, MLflow or serving manager | Confirm the published `PREFECT_PORT`, `MLFLOW_PORT` and `SERVING_MANAGER_PORT`. Check `make local-logs` locally for readiness and credentials. |
+
+**Run the next command only on an isolated test stack.** It creates a project,
+run and registered model, then starts a model server and leaves them available.
+Compose shares one endpoint per model name across projects. The check refuses
+an existing visible churn-classifier endpoint. It cannot detect hidden projects,
+orphaned containers or concurrent deploys. Do not run it on a shared engine.
+
+```bash
+make first-model
+```
+
+A pass prints the new run ID, Prefect ID, four completed steps, model ID,
+version, accuracy, training and registration log checks, endpoint host and one
+binary prediction through the gateway. Open that run's **train-model** and
+**register-model** logs. A successful status alone cannot pass. Use a
+pipeline-runner checkout with training output and the registered model ID in
+its logs. After updating the checkout use `make local-build-up` to rebuild
+changed images. This check targets the built-in Compose training flow only.
+
+`make smoke` includes the same path before its agent and feature checks. For
+older images it accepts a scoped training success event with an explicit warning
+if the runner emitted no logs. Use `REQUIRE_RUNNER_LOGS=1 make smoke` for the
+same strict checks as `make first-model`. To test a particular runner revision
+in an isolated CI stack, run the Pressure workflow with `pipeline_runner_sha`
+set to its 40-character commit ID. This also enables strict checks. For a
+coordinated MLflow update, set `workspace_sha` to the corresponding workbench
+commit ID. Pressure checks that the tracking and serving image, training runner
+and workbench agree on MLflow before building.
+
 ### Network exposure
 
 The local stack ships development credentials, so every port it publishes binds to

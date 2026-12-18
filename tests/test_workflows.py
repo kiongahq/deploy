@@ -1,7 +1,9 @@
 """Workflows that boot compose.yaml must provide what it requires: it has no
 PostgreSQL default, and the nightly Pressure run failed on every job without one."""
 
+import os
 import re
+import subprocess
 
 import yaml
 
@@ -62,3 +64,40 @@ def test_the_configure_policy_lane_runs_against_the_pinned_openbao_and_cannot_sk
     for step in job["steps"]:
         if "uses" in step:
             assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", step["uses"]), step["uses"]
+
+
+def test_pressure_can_validate_an_exact_runner_revision_with_strict_training_evidence():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pressure.yml").read_text())
+    for name in ("stack", "build"):
+        steps = workflow["jobs"][name]["steps"]
+        pin = next(step for step in steps if "RUNNER_SHA" in step.get("env", {}))
+        assert pin["env"]["RUNNER_SHA"] == "${{ inputs.pipeline_runner_sha }}"
+        assert pin["env"]["WORKSPACE_SHA"] == "${{ inputs.workspace_sha }}"
+        script = pin["run"]
+        assert 'bash scripts/pressure-revisions.sh' in script
+        assert 'echo "REQUIRE_RUNNER_LOGS=1" >> "$GITHUB_ENV"' in script
+        assert steps.index(pin) < next(i for i, step in enumerate(steps) if "docker compose" in step.get("run", ""))
+
+def test_pressure_refuses_skewed_mlflow_or_non_sha_revisions(tmp_path):
+    src = tmp_path / "src"
+    (src / "pipeline-runner").mkdir(parents=True)
+    (src / "workspace/jupyter").mkdir(parents=True)
+    version = re.search(r"^ARG MLFLOW_VERSION=v(\S+)$", (ROOT / "mlflow/Dockerfile").read_text(), re.M)[1]
+    assert f"mlflow=={version}" in (ROOT / "CONTRIBUTING.md").read_text()
+    req = src / "pipeline-runner/requirements.txt"
+    image = src / "workspace/jupyter/Dockerfile"
+    req.write_text(f"mlflow=={version}\n")
+    image.write_text(f'    "mlflow=={version}"\n')
+
+    def check(runner="", workspace=""):
+        env = dict(os.environ, KIONGA_SRC=str(src), RUNNER_SHA=runner, WORKSPACE_SHA=workspace)
+        return subprocess.run(["bash", "scripts/pressure-revisions.sh"], cwd=ROOT, env=env, capture_output=True, text=True)
+
+    assert check().returncode == 0
+    for bad in [check(runner="main"), check(workspace="--help")]:
+        assert bad.returncode and "full commit SHA" in bad.stderr
+    image.write_text('    "mlflow==0.0.0"\n')
+    assert check().returncode
+    image.write_text(f'    "mlflow=={version}"\n')
+    req.write_text("mlflow==0.0.0\n")
+    assert check().returncode
