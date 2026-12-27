@@ -6,6 +6,7 @@ left behind after a release repeats what already shipped."""
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,8 @@ def git(root, *args):
 
 def problem(root, anchor):
     """Why release notes must not start from this commit, or None."""
+    if not re.fullmatch(r"[0-9a-f]{40}", anchor):
+        return "last-release-sha must be a full commit hash"
     if git(root, "merge-base", "--is-ancestor", anchor, "HEAD").returncode:
         return "last-release-sha is not on this branch"
     if not git(root, "log", "-1", "--format=%s", anchor).stdout.startswith(RELEASE):
@@ -81,3 +84,10 @@ def test_refuses_an_older_release_another_history_and_an_ordinary_commit(repo):
     git(root, "switch", "-q", "--orphan", "other")
     commit("feat: unrelated")
     assert "not on this branch" in problem(root, older)
+
+
+def test_refuses_anything_but_a_full_hash(repo):
+    root, commit = repo
+    anchor = commit(RELEASE + "0.1.0")
+    for value in ("", "HEAD", "main", anchor[:7], anchor + "^0", anchor + "\n"):
+        assert "full commit hash" in problem(root, value), value
