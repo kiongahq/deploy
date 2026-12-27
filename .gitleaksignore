@@ -2,11 +2,16 @@
 # none is a real credential, and the test now assembles them at run time.
 # A hex placeholder for KIONGA_INTERNAL_TOKEN.
 47dcfb82c2cdabac2fff9fa49feea8e045f6ef5a:tests/test_support_bundle.py:generic-api-key:28
+583e4141b9ef29fa7522854a9fbd6afe74deefed:tests/test_support_bundle.py:generic-api-key:28
 # A JWT whose payload is {"sub":"mark"} and whose signature is the text "signature-value".
 47dcfb82c2cdabac2fff9fa49feea8e045f6ef5a:tests/test_support_bundle.py:jwt:32
+583e4141b9ef29fa7522854a9fbd6afe74deefed:tests/test_support_bundle.py:jwt:32
 # An sk-proj- prefix followed by the alphabet.
 47dcfb82c2cdabac2fff9fa49feea8e045f6ef5a:tests/test_support_bundle.py:generic-api-key:37
+583e4141b9ef29fa7522854a9fbd6afe74deefed:tests/test_support_bundle.py:generic-api-key:37
 # KIONGA_SECRETS="local" is the secrets mode (local or openbao), not a credential.
 330630af35f82405e2afc3e225c533f493b72995:tests/test_compose_secrets.py:generic-api-key:328
+c35b68b865ffcbe7c92c4bc896afb8ab4e8fa909:tests/test_compose_secrets.py:generic-api-key:328
 # The same line after the squash merge of that branch into main (deploy#69).
 4028d35b5b6ba71edcdbf8109ba6826094e8c41d:tests/test_compose_secrets.py:generic-api-key:366
+d1203523c823de89a345b42484ec4e224a1a96cb:tests/test_compose_secrets.py:generic-api-key:366
