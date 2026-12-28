@@ -1123,6 +1123,7 @@ class Runner:
                 raise StepFailed(f"{method} {path} returned {code}: {json.dumps(body)[:300]}")
             return body
 
+        self._git_queries_are_refused()
         project_id = self._project(api)
         path = f"/api/v1/images/{api('POST', '/api/v1/images', image_payload(self.s, project_id))['id']}"
         build = api("POST", f"{path}/builds")
@@ -1148,6 +1149,24 @@ class Runner:
             raise StepFailed(f"deleting an image an application runs returned {code}: {json.dumps(body)[:200]}")
         self._cancel_image_build(api, project_id)
         return f"built {image} in {seconds:.0f}s; {url} serves it; {ran}; a running build was cancelled and its image deleted"
+
+    def _git_queries_are_refused(self) -> None:
+        """A build stores its Git address, so the cluster must not take one
+        with a query, which can hold a token. Nothing is created here."""
+        def create(git: str) -> None:
+            manifest = {"apiVersion": "kionga.dev/v1alpha1", "kind": "KiongaImageBuild", "metadata": {"name": "e2e-git-address"},
+                        "spec": {"repository": "e2e.git-address", "source": {"git": git}}}
+            self.kube.run("create", "--dry-run=server", "-f", "-", input_text=json.dumps(manifest))
+
+        address = "https://git.example.com/acme/app.git"
+        create(address)
+        try:
+            create(f"{address}?private_token=e2e")
+        except RuntimeError as error:
+            if "source.git must not have a query" not in str(error):
+                raise
+        else:
+            raise StepFailed("the cluster accepts a KiongaImageBuild with a query in source.git")
 
     def _cancel_image_build(self, api: Callable[..., dict], project_id: str) -> None:
         path = f"/api/v1/images/{api('POST', '/api/v1/images', slow_image_payload(self.s, project_id))['id']}"

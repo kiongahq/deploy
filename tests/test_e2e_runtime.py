@@ -208,14 +208,22 @@ class BuildPods:
     """kubectl for the images step: what the container of the slow build does."""
     context = "c"
 
-    def __init__(self, gateway, before=("waiting", "running"), after=("running", None)):
+    def __init__(self, gateway, before=("waiting", "running"), after=("running", None), refusal="source.git must not have a query (?)", refuses="?"):
         self.gateway, self.before, self.after = gateway, list(before), list(after)
+        self.refusal, self.refuses, self.addresses = refusal, refuses, []
 
     def get(self, kind, name, namespace=None):
         assert (kind, name) == ("kiongaimagebuild", "b2")
         return {"status": {"jobName": "b2-job"}}
 
-    def run(self, *args, **_):
+    def run(self, *args, input_text=None, **_):
+        if args == ("create", "--dry-run=server", "-f", "-"):
+            manifest = json.loads(input_text)
+            assert manifest["kind"] == "KiongaImageBuild"
+            self.addresses.append(manifest["spec"]["source"]["git"])
+            if self.refusal and self.refuses in self.addresses[-1]:
+                raise RuntimeError(f"create: {self.refusal}")
+            return ""
         assert args == ("get", "pods", "-l", "job-name=b2-job", "-o", "json")
         states = self.after if any(path.endswith("/cancel") for _, path, _ in self.gateway.calls) else self.before
         state = states.pop(0) if len(states) > 1 else states[0]
@@ -223,7 +231,22 @@ class BuildPods:
 
 
 def run_images_step(gateway, **pods):
-    return e2e.Runner(lane_settings(), BuildPods(gateway, **pods), BuiltPage())._images(gateway)
+    kube = BuildPods(gateway, **pods)
+    detail = e2e.Runner(lane_settings(), kube, BuiltPage())._images(gateway)
+    assert ["?" in address for address in kube.addresses] == [False, True]
+    return detail
+
+
+@pytest.mark.parametrize("cluster, error, words", [
+    ({"refusal": ""}, e2e.StepFailed, "accepts a KiongaImageBuild with a query"),
+    ({"refusal": "the server is down"}, RuntimeError, "the server is down"),
+    ({"refuses": "https"}, RuntimeError, "must not have a query"),
+])
+def test_images_step_needs_a_cluster_that_refuses_only_git_queries(cluster, error, words):
+    gateway = ImagesGateway()
+    with pytest.raises(error, match=words):
+        run_images_step(gateway, **cluster)
+    assert not gateway.calls, "nothing is built before the check"
 
 
 class ImagesGateway:
@@ -283,12 +306,12 @@ def test_images_step_runs_the_built_digest_as_application_and_pipeline_step():
 
 def test_images_step_reports_a_failed_build_with_its_log():
     with pytest.raises(e2e.StepFailed, match="why it ended[\\s\\S]*step 3 broke"):
-        e2e.Runner(lane_settings(), None, BuiltPage())._images(ImagesGateway(build_status="failed"))
+        run_images_step(ImagesGateway(build_status="failed"))
 
 
 def test_images_step_fails_when_an_image_in_use_can_be_deleted():
     with pytest.raises(e2e.StepFailed, match="returned 204"):
-        e2e.Runner(lane_settings(), None, BuiltPage())._images(ImagesGateway(delete=(204, {})))
+        run_images_step(ImagesGateway(delete=(204, {})))
 
 
 @pytest.mark.parametrize("change,words", [

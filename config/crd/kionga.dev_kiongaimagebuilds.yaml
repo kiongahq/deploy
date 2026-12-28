@@ -144,6 +144,9 @@ spec:
               rule: has(self.source) != has(self.inlineDockerfile)
             - message: gitSecretRef needs source
               rule: '!has(self.gitSecretRef) || has(self.source)'
+            - message: source.git must not have a query (?), which can hold a credential;
+                name a Secret in gitSecretRef
+              rule: '!has(self.source) || !self.source.git.contains(''?'')'
           status:
             description: ImageBuildStatus is the observed state of a KiongaImageBuild.
             properties:
