@@ -112,7 +112,11 @@ def test_kind_lane_creates_no_platform_secret_with_kubectl():
     setup = (ROOT / "scripts/kind-ci-up.sh").read_text()
     created = re.findall(r"create secret generic (\S+)", setup)
     assert set(created) == {"postgres", "objectstore"}, created
-    assert all("-n kionga-data" in line for line in setup.splitlines() if "create secret" in line)
+    elsewhere = [line for line in setup.splitlines() if "create secret" in line and "-n kionga-data" not in line]
+    # The one exception holds no credential: the chart wants a push Secret, and
+    # the lane's own registry asks for no sign-in.
+    assert len(elsewhere) == 1 and "-n kionga-workloads create secret docker-registry e2e-registry-push " in elsewhere[0], elsewhere
+    assert re.findall(r"--docker-password=(\S+)", setup) == ["not-a-credential"]
     assert "openbao-bootstrap.sh" in setup and "seed" in setup and "--set-file \"secretStore.openbao.caBundle=" in setup
     values = yaml.safe_load((ROOT / "kind/ci/values.yaml").read_text())
     assert values["secretStore"]["openbao"]["enabled"] and values["externalSecrets"]["enabled"]
