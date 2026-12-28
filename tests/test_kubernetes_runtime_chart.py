@@ -138,6 +138,7 @@ def test_image_build_schema_is_one_immutable_build_without_credentials():
     rules = " ".join(rule["rule"] for rule in spec["x-kubernetes-validations"])
     assert "self == oldSelf" in rules, "a build never changes"
     assert "has(self.source) != has(self.inlineDockerfile)" in rules
+    assert "!has(self.source) || !self.source.git.contains('?')" in rules, "a query can hold a token"
     assert fields["inlineDockerfile"]["maxLength"] == 65536
     assert set(fields["gitSecretRef"]["properties"]) == {"name"}, "a reference, never the token"
     assert fields["source"] == schema_of("kiongaapplications")["spec"]["properties"]["source"] | {"description": fields["source"]["description"]}
