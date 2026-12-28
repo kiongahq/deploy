@@ -492,7 +492,8 @@ def test_preflight_requires_kionga_crds_when_the_chart_does_not_install_them(tmp
 def test_preflight_requires_the_image_build_crd_only_where_images_are_built(tmp_path, registry, served, needed):
     kinds = ["KiongaAgent", "KiongaWorkspace", "KiongaModelPromotion", "KiongaTool", "KiongaConnection", "KiongaApplication",
              "KiongaFunction", "KiongaModelDeployment"] + ["KiongaImageBuild"] * served
-    versions = [f"kionga.dev/v1alpha1/{kind}" for kind in kinds] + ["external-secrets.io/v1/ExternalSecret", "monitoring.coreos.com/v1/ServiceMonitor"]
+    versions = [f"kionga.dev/v1alpha1/{kind}" for kind in kinds] + [
+        "external-secrets.io/v1/ExternalSecret", "external-secrets.io/v1/SecretStore", "monitoring.coreos.com/v1/ServiceMonitor"]
     result = render_raw(tmp_path, *[arg for version in versions for arg in ("--api-versions", version)], crds={"install": False},
                         applications={"registry": {"url": registry}}, preflight={"enabled": True, "enforceOffline": True})
     assert (result.returncode != 0) == needed, result.stderr
