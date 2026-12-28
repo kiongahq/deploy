@@ -495,7 +495,7 @@ def test_preflight_requires_the_image_build_crd_only_where_images_are_built(tmp_
     versions = [f"kionga.dev/v1alpha1/{kind}" for kind in kinds] + [
         "external-secrets.io/v1/ExternalSecret", "external-secrets.io/v1/SecretStore", "monitoring.coreos.com/v1/ServiceMonitor"]
     result = render_raw(tmp_path, *[arg for version in versions for arg in ("--api-versions", version)], crds={"install": False},
-                        applications={"registry": {"url": registry}}, preflight={"enabled": True, "enforceOffline": True})
+                        applications={"registry": {"url": registry, "pushSecretName": "push"}}, preflight={"enabled": True, "enforceOffline": True})
     assert (result.returncode != 0) == needed, result.stderr
     assert ("kionga.dev/v1alpha1/KiongaImageBuild" in result.stderr) == needed
 
