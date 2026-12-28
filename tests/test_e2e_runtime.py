@@ -207,15 +207,26 @@ def test_built_image_never_accepts_a_build_without_a_digest(build, words):
 class ImagesGateway:
     """The gateway routes the images step uses."""
 
-    def __init__(self, build_status="succeeded", delete=(409, {"error": "image_in_use"})):
+    def __init__(self, build_status="succeeded", delete=(409, {"error": "image_in_use"}), slow=("pending", "running"), after_cancel="cancelled"):
         self.build_status, self.delete, self.calls = build_status, delete, []
+        self.slow, self.after_cancel = list(slow), after_cancel
         self.image = "kind-registry:5000/e2e/kionga-workloads.images.p.e2e-built@sha256:" + "c" * 64
 
     def __call__(self, method, path, payload=None):
         self.calls.append((method, path, payload))
         if (method, path) == ("DELETE", "/api/v1/images/i1"):
             return self.delete
+        if path == "/api/v1/images" and payload["name"].endswith("-slow"):
+            return 201, {"id": "i2"}
+        if path == "/api/v1/images/i2/builds/b2":
+            return 200, {"id": "b2", "status": self.slow.pop(0) if len(self.slow) > 1 else self.slow[0], "message": "why it ended"}
+        if path == "/api/v1/images/i2/builds/b2/cancel":
+            assert self.slow == ["running"], "cancelled before it ran"
+            self.slow = [self.after_cancel]
+            return 202, {"id": "b2", "status": "running"}
         return {
+            "/api/v1/images/i2": (204, {}),
+            "/api/v1/images/i2/builds": (202, {"id": "b2", "status": "pending"}),
             "/api/v1/projects": (201, {"id": "prj-1"}),
             "/api/v1/images": (201, {"id": "i1"}),
             "/api/v1/images/i1/builds": (202, {"id": "b1", "status": "pending"}),
@@ -238,7 +249,9 @@ def test_images_step_runs_the_built_digest_as_application_and_pipeline_step():
     gateway = ImagesGateway()
     detail = e2e.Runner(lane_settings(), None, BuiltPage())._images(gateway)
     assert gateway.image in detail
-    sent = {path: payload for method, path, payload in gateway.calls if method == "POST"}
+    assert [path for method, path, _ in gateway.calls if method == "DELETE"] == ["/api/v1/images/i1", "/api/v1/images/i2"]
+    assert gateway.slow == ["cancelled"]
+    sent = {path: payload for method, path, payload in reversed(gateway.calls) if method == "POST"}
     assert sent["/api/v1/images"]["inline_dockerfile"].startswith(f"FROM {e2e.BUSYBOX}\n") and "source" not in sent["/api/v1/images"]
     assert "\nUSER 65534\n" in sent["/api/v1/images"]["inline_dockerfile"], "restricted pods need a numeric user"
     assert sent["/api/v1/images"]["build_args"] == [{"name": "GREETING", "value": e2e.IMAGE_GREETING}]
@@ -254,6 +267,15 @@ def test_images_step_reports_a_failed_build_with_its_log():
 def test_images_step_fails_when_an_image_in_use_can_be_deleted():
     with pytest.raises(e2e.StepFailed, match="returned 204"):
         e2e.Runner(lane_settings(), None, BuiltPage())._images(ImagesGateway(delete=(204, {})))
+
+
+@pytest.mark.parametrize("change,words", [
+    ({"after_cancel": "succeeded"}, "is succeeded, not cancelled: why it ended"),
+    ({"slow": ("failed",)}, "is failed, not running: why it ended"),
+])
+def test_images_step_fails_when_a_running_build_is_not_cancelled(change, words):
+    with pytest.raises(e2e.StepFailed, match=words):
+        e2e.Runner(lane_settings(), None, BuiltPage())._images(ImagesGateway(**change))
 
 
 def test_lane_registry_is_reachable_by_builds_and_nodes_and_holds_no_real_credential():

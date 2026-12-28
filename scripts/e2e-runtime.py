@@ -744,6 +744,11 @@ def image_payload(s: Settings, project_id: str) -> dict:
             "build_args": [{"name": "GREETING", "value": IMAGE_GREETING}]}
 
 
+def slow_image_payload(s: Settings, project_id: str) -> dict:
+    """An image that is still building when the step cancels it."""
+    return {"project_id": project_id, "name": f"{s.image}-slow", "inline_dockerfile": f"FROM {BUSYBOX}\nRUN sleep 1800\n"}
+
+
 def image_app_payload(s: Settings, project_id: str, image: str) -> dict:
     return {"project_id": project_id, "name": s.image_app, "image": image, "port": 8080, "health_path": "/", "visibility": "public",
             "replicas": {"min": 1, "max": 1}, "resources": {"cpu": "20m", "memory": "32Mi"}}
@@ -1141,7 +1146,26 @@ class Runner:
         code, body = call("DELETE", path)
         if code != 409 or body.get("error") != "image_in_use":
             raise StepFailed(f"deleting an image an application runs returned {code}: {json.dumps(body)[:200]}")
-        return f"built {image} in {seconds:.0f}s; {url} serves it; {ran}"
+        self._cancel_image_build(api, project_id)
+        return f"built {image} in {seconds:.0f}s; {url} serves it; {ran}; a running build was cancelled and its image deleted"
+
+    def _cancel_image_build(self, api: Callable[..., dict], project_id: str) -> None:
+        path = f"/api/v1/images/{api('POST', '/api/v1/images', slow_image_payload(self.s, project_id))['id']}"
+        build = f"{path}/builds/{api('POST', f'{path}/builds')['id']}"
+
+        def reached(want: str) -> dict:
+            def check() -> Optional[dict]:
+                item = api("GET", build)
+                return item if item.get("status") not in ("pending", "running") or item["status"] == want else None
+            item = poll(check, self.s.timeout, 1, what=f"{build} to be {want}")
+            if item["status"] != want:
+                raise StepFailed(f"image build is {item['status']}, not {want}: {item.get('message') or 'no message'}")
+            return item
+
+        reached("running")
+        api("POST", f"{build}/cancel")
+        reached("cancelled")
+        api("DELETE", path)
 
 
     # OpenBao secret steps -----------------------------------------------------
