@@ -49,6 +49,15 @@ applications:
   fallbackIngress:
     enabled: true
     annotations: {traefik.ingress.kubernetes.io/router.priority: "1"}
+  # Image builds push to the lane's registry container over the kind network.
+  registry:
+    url: kind-registry:5000/e2e
+    pushSecretName: e2e-registry-push
+    insecure: true
+  build:
+    extraEgress:
+      - to: [{ipBlock: {cidr: 172.16.0.0/12}}]
+        ports: [{port: 5000}]
 functions:
   enabled: true
   scaleDownSeconds: 30

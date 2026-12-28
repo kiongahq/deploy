@@ -175,9 +175,104 @@ def test_run_steps_continues_after_a_failure_and_skips_dependents():
     results = e2e.run_steps(runner, e2e.STEPS)
     status = {r["step"]: r["status"] for r in results}
     assert status == {"application": "failed", "recovery": "skipped", "scale-up": "passed", "function": "passed",
-                      "function-schedule": "passed", "agent": "passed", "model": "failed", "pipeline": "passed"}
+                      "function-schedule": "passed", "agent": "passed", "model": "failed", "pipeline": "passed", "images": "passed"}
     assert "recovery" not in runner.ran
     assert json.dumps(results)
+
+
+def lane_settings():
+    return e2e.Settings(context="c", namespace="kionga-workloads", base_domain="apps.127.0.0.1.sslip.io", gateway_url="https://g",
+                        ca_file=None, agent_image="a", local_user="admin", local_password="p", model_name="m", model_version="1", timeout=1)
+
+
+@pytest.mark.parametrize("build,result", [
+    ({"status": "pending"}, None),
+    ({"status": "running"}, None),
+    ({"status": "succeeded", "image": "r:5000/e2e/x@sha256:" + "a" * 64}, "r:5000/e2e/x@sha256:" + "a" * 64),
+])
+def test_built_image_waits_for_a_digest(build, result):
+    assert e2e.built_image(build) == result
+
+
+@pytest.mark.parametrize("build,words", [
+    ({"status": "failed", "message": "the build failed; its log shows the step that failed"}, "its log shows"),
+    ({"status": "cancelled", "message": "the build was cancelled"}, "cancelled"),
+    ({"status": "succeeded", "image": "r:5000/e2e/x:latest"}, "x:latest"),
+])
+def test_built_image_never_accepts_a_build_without_a_digest(build, words):
+    with pytest.raises(e2e.StepFailed, match=words):
+        e2e.built_image(build)
+
+
+class ImagesGateway:
+    """The gateway routes the images step uses."""
+
+    def __init__(self, build_status="succeeded", delete=(409, {"error": "image_in_use"})):
+        self.build_status, self.delete, self.calls = build_status, delete, []
+        self.image = "kind-registry:5000/e2e/kionga-workloads.images.p.e2e-built@sha256:" + "c" * 64
+
+    def __call__(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if (method, path) == ("DELETE", "/api/v1/images/i1"):
+            return self.delete
+        return {
+            "/api/v1/projects": (201, {"id": "prj-1"}),
+            "/api/v1/images": (201, {"id": "i1"}),
+            "/api/v1/images/i1/builds": (202, {"id": "b1", "status": "pending"}),
+            "/api/v1/images/i1/builds/b1": (200, {"id": "b1", "status": self.build_status, "image": self.image, "message": "why it ended"}),
+            "/api/v1/images/i1/builds/b1/logs?tail=40": (200, {"lines": "step 3 broke"}),
+            "/api/v1/applications": (201, {}),
+            "/api/v1/pipelines/definitions": (201, {"id": "d1"}),
+            "/api/v1/pipelines/submit": (202, {"id": "r1"}),
+            "/api/v1/pipelines/runs/r1": (200, {"status": "succeeded"}),
+        }[path]
+
+
+class BuiltPage:
+    def request(self, method, url, **_):
+        assert url == "https://e2e-built-web.apps.127.0.0.1.sslip.io/"
+        return 200, e2e.IMAGE_GREETING
+
+
+def test_images_step_runs_the_built_digest_as_application_and_pipeline_step():
+    gateway = ImagesGateway()
+    detail = e2e.Runner(lane_settings(), None, BuiltPage())._images(gateway)
+    assert gateway.image in detail
+    sent = {path: payload for method, path, payload in gateway.calls if method == "POST"}
+    assert sent["/api/v1/images"]["inline_dockerfile"].startswith(f"FROM {e2e.BUSYBOX}\n") and "source" not in sent["/api/v1/images"]
+    assert "\nUSER 65534\n" in sent["/api/v1/images"]["inline_dockerfile"], "restricted pods need a numeric user"
+    assert sent["/api/v1/images"]["build_args"] == [{"name": "GREETING", "value": e2e.IMAGE_GREETING}]
+    assert sent["/api/v1/applications"]["image"] == gateway.image
+    assert [job["image"] for job in sent["/api/v1/pipelines/definitions"]["jobs"]] == [gateway.image]
+
+
+def test_images_step_reports_a_failed_build_with_its_log():
+    with pytest.raises(e2e.StepFailed, match="why it ended[\\s\\S]*step 3 broke"):
+        e2e.Runner(lane_settings(), None, BuiltPage())._images(ImagesGateway(build_status="failed"))
+
+
+def test_images_step_fails_when_an_image_in_use_can_be_deleted():
+    with pytest.raises(e2e.StepFailed, match="returned 204"):
+        e2e.Runner(lane_settings(), None, BuiltPage())._images(ImagesGateway(delete=(204, {})))
+
+
+def test_lane_registry_is_reachable_by_builds_and_nodes_and_holds_no_real_credential():
+    values = yaml.safe_load((ROOT / "kind/ci/values.yaml").read_text())["applications"]
+    setup = (ROOT / "scripts/kind-ci-up.sh").read_text()
+    host = values["registry"]["url"].split("/")[0]
+    assert host == "kind-registry:5000" and values["registry"]["insecure"] is True
+    assert values["build"]["extraEgress"] == [{"to": [{"ipBlock": {"cidr": "172.16.0.0/12"}}], "ports": [{"port": 5000}]}]
+    assert 'for name in "$REGISTRY" "$REGISTRY_NAME:5000"; do' in setup, "nodes pull built images by the name builds push to"
+    assert f"create secret docker-registry {values['registry']['pushSecretName']}" in setup
+
+
+def test_workflow_lets_rootless_builds_create_user_namespaces():
+    steps = yaml.safe_load((ROOT / ".github/workflows/kubernetes-e2e.yml").read_text())["jobs"]["e2e"]["steps"]
+    names = [step.get("name") for step in steps]
+    index = next(i for i, step in enumerate(steps) if "apparmor_restrict_unprivileged_userns=0" in step.get("run", ""))
+    assert index < names.index("Build, install prerequisites and the chart")
+    run = next(step for step in steps if step.get("name") == "Run the e2e steps")
+    assert set(run["env"]["STEPS"].split("'")[1].split(",")) == set(e2e.STEPS)
 
 
 def test_cli_rejects_unknown_steps(tmp_path):

@@ -2,8 +2,9 @@
 # Build Kionga from component checkouts and install it on a fresh kind cluster
 # the way a customer would: prerequisites, OpenBao bootstrap and seeding, then
 # the chart with digest-pinned images. Every platform Secret comes from OpenBao
-# through External Secrets Operator; only the test databases in kionga-data get
-# kubectl-created Secrets. For Linux CI (.github/workflows/kubernetes-e2e.yml); it needs Docker,
+# through External Secrets Operator; only the test databases in kionga-data and
+# the placeholder login for the lane's own registry get kubectl-created Secrets.
+# For Linux CI (.github/workflows/kubernetes-e2e.yml); it needs Docker,
 # kind, kubectl, helm and about 20 GB of disk. Images go to a registry container
 # on this machine only (localhost:5001), never to a public registry.
 #
@@ -53,8 +54,12 @@ if [[ "$(docker inspect -f '{{.State.Running}}' "$REGISTRY_NAME" 2>/dev/null || 
 fi
 kind get clusters | grep -Fxq "$CLUSTER" || kind create cluster --name "$CLUSTER" --config "$ROOT/kind/ci/cluster.yaml" --image "$KIND_NODE_IMAGE" --wait 5m
 for node in $(kind get nodes --name "$CLUSTER"); do
-  docker exec "$node" mkdir -p "/etc/containerd/certs.d/$REGISTRY"
-  printf '[host."http://%s:5000"]\n' "$REGISTRY_NAME" | docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$REGISTRY/hosts.toml"
+  # Image builds run in the cluster and push to the registry by its name on the
+  # kind network, so the nodes pull what they built by that name too.
+  for name in "$REGISTRY" "$REGISTRY_NAME:5000"; do
+    docker exec "$node" mkdir -p "/etc/containerd/certs.d/$name"
+    printf '[host."http://%s:5000"]\n' "$REGISTRY_NAME" | docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$name/hosts.toml"
+  done
 done
 docker network connect kind "$REGISTRY_NAME" 2>/dev/null || true
 
@@ -194,6 +199,10 @@ helm upgrade --install kionga "$chart" "${initial[@]}" --kube-context "$CONTEXT"
 if [[ ${PUBLISHED_IMAGES:-false} == true ]]; then
   pull_secret kionga-workloads
 fi
+# The chart requires a push Secret. The lane's registry asks for no sign-in, so
+# this one holds a placeholder, not a credential.
+"${KUBECTL[@]}" -n kionga-workloads create secret docker-registry e2e-registry-push --docker-server="$REGISTRY_NAME:5000" \
+  --docker-username=e2e --docker-password=not-a-credential --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f -
 for namespace in kionga-system kionga-workloads; do
   "${KUBECTL[@]}" -n "$namespace" wait --for=condition=Ready secretstore/kionga-store --timeout=180s
   "${KUBECTL[@]}" -n "$namespace" wait --for=condition=Ready externalsecret --all --timeout=180s

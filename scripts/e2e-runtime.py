@@ -23,6 +23,10 @@ duration; the run fails if any step failed. Steps:
                 logged with it, and that sample scores on the deployment
   pipeline      a container pipeline runs through the gateway's Kubernetes Jobs
                 executor to success
+  images        an image written as a Dockerfile is built through the gateway
+                and pushed to the lane's registry; an application serves from
+                its digest, a pipeline step runs it, and the gateway refuses to
+                delete it while the application uses it
 
 OpenBao secret steps (SECRET_STEPS, run with --steps and --openbao-key-file):
 
@@ -47,7 +51,7 @@ OpenBao secret steps (SECRET_STEPS, run with --steps and --openbao-key-file):
                    ExternalSecret syncs again and the tokens still open
 
 The objects are created through the Kubernetes API (the operator contract),
-except the pipeline, which goes through the gateway API. Pure helpers (status
+except the pipeline and the images, which go through the gateway API. Pure helpers (status
 parsing, polling, load accounting) are unit tested in tests/test_e2e_runtime.py.
 """
 
@@ -98,6 +102,9 @@ BUSYBOX = "busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd6
 # count near 1 and the HPA saw nothing to do in some runs.
 LOAD_IMAGE = "traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44"
 LOAD_HOLD_SECONDS = 0.5
+# The images step's build argument. A shell, a comma-splitting option parser or
+# the kubelet's $(NAME) expansion would each change it.
+IMAGE_GREETING = "built by kionga, $(id) $(DOCKER_CONFIG) --opt x=y; 'ok'"
 LOAD_CLIENTS = 60
 LOAD_SECONDS = 150
 IRIS_SAMPLE = [[5.1, 3.5, 1.4, 0.2], [6.7, 3.0, 5.2, 2.3]]
@@ -662,6 +669,8 @@ class Settings:
     load_app: str = "e2e-load"
     function: str = "e2e-fn"
     scheduled_function: str = "e2e-cron"
+    image: str = "e2e-built"
+    image_app: str = "e2e-built-web"
     timeout: float = 300
     scale_down_seconds: float = 30
     openbao_key_file: str = ""
@@ -723,6 +732,33 @@ def scheduled_function_manifest(s: Settings) -> dict:
             "spec": {"image": HTTP_ECHO, "port": 5678, "env": [{"name": "ECHO_TEXT", "value": "scheduled"}],
                      "replicas": {"min": 0, "max": 1}, "scaling": {"metric": "requests", "target": 10},
                      "schedules": [{"cron": "* * * * *"}]}}
+
+
+def image_payload(s: Settings, project_id: str) -> dict:
+    """An image with no repository: a RUN step, a build argument with
+    characters a shell would act on, and a numeric user, which restricted
+    namespaces need. It serves its page on 8080."""
+    dockerfile = "\n".join([f"FROM {BUSYBOX}", "ARG GREETING", 'RUN mkdir /www && printf %s "$GREETING" > /www/index.html',
+                            "USER 65534", 'CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]', ""])
+    return {"project_id": project_id, "name": s.image, "description": "kind e2e", "inline_dockerfile": dockerfile,
+            "build_args": [{"name": "GREETING", "value": IMAGE_GREETING}]}
+
+
+def image_app_payload(s: Settings, project_id: str, image: str) -> dict:
+    return {"project_id": project_id, "name": s.image_app, "image": image, "port": 8080, "health_path": "/", "visibility": "public",
+            "replicas": {"min": 1, "max": 1}, "resources": {"cpu": "20m", "memory": "32Mi"}}
+
+
+def built_image(build: dict) -> Optional[str]:
+    """The digest address of a finished build, None while it is under way; a
+    build that ended any other way raises with its own message."""
+    status = build.get("status")
+    if status in ("pending", "running"):
+        return None
+    image = str(build.get("image") or "")
+    if status != "succeeded" or not re.fullmatch(r"\S+@sha256:[0-9a-f]{64}", image):
+        raise StepFailed(f"image build ended {status}: {build.get('message') or image or 'no message'}")
+    return image
 
 
 def schedule_cronjob_name(function: str, index: int = 0) -> str:
@@ -1051,19 +1087,61 @@ class Runner:
                 raise StepFailed(f"{method} {path} returned {code}: {text[:300]}")
             return json.loads(text) if text else {}
 
+        return self._run_pipeline(api, self._project(api), "e2e-jobs", BUSYBOX, "echo kionga-e2e-ok")
+
+    @staticmethod
+    def _project(api: Callable[..., dict]) -> str:
         project = api("POST", "/api/v1/projects", {"name": f"e2e-{int(time.time())}", "description": "kind e2e", "template": "blank"})
-        project_id = project.get("id") or project.get("project", {}).get("id")
+        return project.get("id") or project.get("project", {}).get("id")
+
+    def _run_pipeline(self, api: Callable[..., dict], project_id: str, name: str, image: str, script: str) -> str:
         definition = api("POST", "/api/v1/pipelines/definitions", {
-            "project_id": project_id, "name": "e2e-jobs", "version": "1", "execution_mode": "prefect",
-            "jobs": [{"name": "hello", "kind": "container", "image": BUSYBOX, "command": ["sh", "-c", "echo kionga-e2e-ok"],
+            "project_id": project_id, "name": name, "version": "1", "execution_mode": "prefect",
+            "jobs": [{"name": "hello", "kind": "container", "image": image, "command": ["sh", "-c", script],
                       "resources": {"cpu": "100m", "memory": "64Mi"}, "retries": 0, "timeout_seconds": 300}]})
-        run = api("POST", "/api/v1/pipelines/submit", {"project_id": project_id, "name": "e2e-jobs", "definition_id": definition.get("id")})
+        run = api("POST", "/api/v1/pipelines/submit", {"project_id": project_id, "name": name, "definition_id": definition.get("id")})
         run_id = run.get("id") or run.get("run", {}).get("id")
         final = poll(lambda: (lambda r: r if pipeline_state(r) != "running" else None)(api("GET", f"/api/v1/pipelines/runs/{run_id}")),
                      self.s.timeout, 5, what=f"pipeline run {run_id} to finish")
         if pipeline_state(final) != "success":
             raise StepFailed(f"pipeline run {run_id} ended {final.get('status')}: {json.dumps(final)[:400]}")
         return f"run {run_id} {final.get('status')} through the Jobs executor"
+
+    def step_images(self) -> str:
+        with self.gateway_api() as call:
+            return self._images(call)
+
+    def _images(self, call: Callable[..., tuple[int, Any]]) -> str:
+        def api(method: str, path: str, payload: Any = None) -> dict:
+            code, body = call(method, path, payload)
+            if code >= 300:
+                raise StepFailed(f"{method} {path} returned {code}: {json.dumps(body)[:300]}")
+            return body
+
+        project_id = self._project(api)
+        path = f"/api/v1/images/{api('POST', '/api/v1/images', image_payload(self.s, project_id))['id']}"
+        build = api("POST", f"{path}/builds")
+        started = time.monotonic()
+        # poll treats an exception as "not yet", so a failed build is judged
+        # after it, not inside.
+        final = poll(lambda: (lambda b: b if b.get("status") not in ("pending", "running") else None)(api("GET", f"{path}/builds/{build['id']}")),
+                     self.s.timeout * 2, 5, what=f"image build {build['id']} to finish",
+                     describe_last=lambda _: describe(self.kube.get("kiongaimagebuild", build["id"])))
+        try:
+            image = built_image(final)
+        except StepFailed as error:
+            log = api("GET", f"{path}/builds/{build['id']}/logs?tail=40").get("lines", "")
+            raise StepFailed(f"{error}\n{log[-1500:]}") from None
+        seconds = time.monotonic() - started
+        api("POST", "/api/v1/applications", image_app_payload(self.s, project_id, image))
+        url = f"https://{self.s.image_app}.{self.s.base_domain}/"
+        poll(lambda: self.http.request("GET", url) == (200, IMAGE_GREETING), self.s.timeout, 3, what=f"{url} to answer with the built page",
+             describe_last=lambda _: describe(self.kube.get("kiongaapplication", self.s.image_app)))
+        ran = self._run_pipeline(api, project_id, "e2e-built-step", image, "test -s /www/index.html")
+        code, body = call("DELETE", path)
+        if code != 409 or body.get("error") != "image_in_use":
+            raise StepFailed(f"deleting an image an application runs returned {code}: {json.dumps(body)[:200]}")
+        return f"built {image} in {seconds:.0f}s; {url} serves it; {ran}"
 
 
     # OpenBao secret steps -----------------------------------------------------
@@ -1423,7 +1501,7 @@ class Runner:
                 os.remove(path)
 
 
-STEPS = ["application", "recovery", "scale-up", "function", "function-schedule", "agent", "model", "pipeline"]
+STEPS = ["application", "recovery", "scale-up", "function", "function-schedule", "agent", "model", "pipeline", "images"]
 SECRET_STEPS = ["secrets", "secret-rotation", "workload-secret", "transit", "rewrap", "openbao-snapshot"]
 DEPENDS = {"recovery": "application", "rewrap": "transit"}
 
