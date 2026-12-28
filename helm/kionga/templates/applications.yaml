@@ -20,9 +20,10 @@ on predictor pods.
 {{- if or (eq $other $apps.baseDomain) (hasSuffix (printf ".%s" $apps.baseDomain) $other) }}{{ fail (printf "applications.baseDomain must not contain %s: an application could take that host name" $other) }}{{ end }}
 {{- end }}
 {{- end }}
-{{- if and $apps.registry.url (not $apps.registry.pushSecretName) }}{{ fail "applications.registry.pushSecretName is required with applications.registry.url" }}{{ end }}
-{{- if not (regexMatch $digest (toString $apps.build.image)) }}{{ fail "applications.build.image must be an immutable repository@sha256:digest" }}{{ end }}
 {{- end }}
+{{- if and $apps.registry.url (not $apps.registry.pushSecretName) }}{{ fail "applications.registry.pushSecretName is required with applications.registry.url" }}{{ end }}
+{{- if and (or $apps.enabled $apps.registry.url) (not (regexMatch $digest (toString $apps.build.image))) }}{{ fail "applications.build.image must be an immutable repository@sha256:digest" }}{{ end }}
+{{- if and $apps.registry.url (not (regexMatch "^([1-9]|1[0-9]|20)$" (toString $apps.build.maxConcurrentImageBuilds))) }}{{ fail "applications.build.maxConcurrentImageBuilds must be between 1 and 20" }}{{ end }}
 {{- if and .Values.functions.enabled (not .Values.keda.enabled) }}{{ fail "functions need keda.enabled: they scale to zero through the KEDA HTTP add-on" }}{{ end }}
 {{- if and .Values.kserve.enabled (not (has .Values.kserve.deploymentMode (list "Standard" "RawDeployment"))) }}{{ fail "kserve.deploymentMode must be Standard or RawDeployment: Kionga does not use Knative" }}{{ end }}
 {{- if and .Values.website.url (not (regexMatch "^https://[^\\s@/]+(/.*)?$" (toString .Values.website.url))) }}{{ fail "website.url must be an https:// URL" }}{{ end }}
@@ -70,9 +71,9 @@ spec:
                 name: {{ .Release.Name }}-gateway
                 port: {number: 8080}
 {{- end }}
-{{- if and $apps.enabled $apps.registry.url .Values.networkPolicy.enabled }}
+{{- if and $apps.registry.url .Values.networkPolicy.enabled }}
 ---
-# Source builds run as rootless BuildKit Jobs in workspaceNamespace (see
+# Source builds and image builds run as rootless BuildKit Jobs in workspaceNamespace (see
 # templates/config.yaml for its Pod Security labels). They may reach DNS,
 # public HTTPS/HTTP (git hosts and registries) and applications.build.extraEgress,
 # never private ranges or the cloud metadata address, and accept no traffic.

@@ -1,0 +1,5 @@
+# A build argument name cannot hold an option.
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: argname, namespace: default}
+spec: {repository: p.x, inlineDockerfile: "FROM scratch", buildArgs: [{name: "A=1 --opt B", value: x}]}

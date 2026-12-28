@@ -70,7 +70,7 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [kionga.dev]
     resources: [kiongaapplications, kiongafunctions, kiongamodeldeployments, kiongaagents, kiongaworkspaces,
-                kiongamodelpromotions, kiongatools, kiongaconnections]
+                kiongamodelpromotions, kiongatools, kiongaconnections, kiongaimagebuilds]
     verbs: [get, list, watch]
   - apiGroups: [keda.sh]
     resources: [scaledobjects]

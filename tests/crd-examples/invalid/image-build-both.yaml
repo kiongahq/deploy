@@ -1,0 +1,5 @@
+# Both a Git source and an inline Dockerfile.
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: both, namespace: default}
+spec: {repository: p.x, source: {git: "https://github.com/x/y.git"}, inlineDockerfile: "FROM scratch"}

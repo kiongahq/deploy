@@ -1,0 +1,5 @@
+# One value per build argument.
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: duplicate, namespace: default}
+spec: {repository: p.x, inlineDockerfile: "FROM scratch", buildArgs: [{name: A, value: "1"}, {name: A, value: "2"}]}

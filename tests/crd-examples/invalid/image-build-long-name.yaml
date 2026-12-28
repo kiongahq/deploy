@@ -1,0 +1,5 @@
+# The build Job adds a suffix to the name.
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, namespace: default}
+spec: {repository: p.x, inlineDockerfile: "FROM scratch"}

@@ -9,8 +9,15 @@ rules:
     verbs: [get, list, watch, create, update, patch, delete]
   # Finalizers let the operator clean up what a deleted application owned.
   - apiGroups: [kionga.dev]
-    resources: [kiongaapplications/finalizers, kiongafunctions/finalizers, kiongamodeldeployments/finalizers]
+    resources: [kiongaapplications/finalizers, kiongafunctions/finalizers, kiongamodeldeployments/finalizers, kiongaimagebuilds/finalizers]
     verbs: [update]
+  # The gateway creates and deletes image builds; the operator only runs them.
+  - apiGroups: [kionga.dev]
+    resources: [kiongaimagebuilds]
+    verbs: [get, list, watch]
+  - apiGroups: [kionga.dev]
+    resources: [kiongaimagebuilds/status]
+    verbs: [get, update, patch]
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch, create, update, patch, delete]
@@ -101,6 +108,11 @@ rules:
   - apiGroups: [kionga.dev]
     resources: [kiongaapplications, kiongafunctions, kiongamodeldeployments]
     verbs: [get, list, watch, create, update, patch, delete]
+  # /api/v1/images: one object per build. Its spec never changes, so there is
+  # no update; patch marks a build as cancelled.
+  - apiGroups: [kionga.dev]
+    resources: [kiongaimagebuilds]
+    verbs: [get, list, create, patch, delete]
   # Workload readiness for the applications API.
   - apiGroups: [apps]
     resources: [deployments]
@@ -150,7 +162,7 @@ rules:
     resources: [kiongaagents, kiongaworkspaces, kiongamodelpromotions, kiongatools, kiongaconnections, deployments, horizontalpodautoscalers, services, persistentvolumeclaims, secrets, configmaps]
     verbs: [get, list, watch]
   - apiGroups: [kionga.dev, networking.k8s.io, policy, "", keda.sh, http.keda.sh, batch]
-    resources: [kiongaapplications, kiongafunctions, kiongamodeldeployments, ingresses, poddisruptionbudgets, serviceaccounts, pods, scaledobjects, httpscaledobjects, interceptorroutes, jobs, cronjobs]
+    resources: [kiongaapplications, kiongafunctions, kiongamodeldeployments, kiongaimagebuilds, ingresses, poddisruptionbudgets, serviceaccounts, pods, scaledobjects, httpscaledobjects, interceptorroutes, jobs, cronjobs]
     verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

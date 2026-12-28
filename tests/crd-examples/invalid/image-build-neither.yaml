@@ -1,0 +1,5 @@
+# Nothing to build.
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: neither, namespace: default}
+spec: {repository: p.x}

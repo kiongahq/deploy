@@ -43,7 +43,7 @@ jobs:
           # The API server validates every schema and CEL rule in config/crd.
           kubectl apply -f config/crd/
           kubectl wait --for=condition=Established crd/kiongaworkspaces.kionga.dev crd/kiongaapplications.kionga.dev \
-            crd/kiongafunctions.kionga.dev crd/kiongamodeldeployments.kionga.dev --timeout=90s
+            crd/kiongafunctions.kionga.dev crd/kiongamodeldeployments.kionga.dev crd/kiongaimagebuilds.kionga.dev --timeout=90s
       - name: CRD validation accepts and refuses the examples
         run: |
           kubectl apply --dry-run=server -f tests/crd-examples/valid.yaml

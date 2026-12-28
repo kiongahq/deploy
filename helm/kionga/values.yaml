@@ -401,7 +401,10 @@ applications:
   fallbackIngress:
     enabled: true
     annotations: {}
-  # Source builds (spec.source). Empty url disables them; image deployments still work.
+  # Where builds push: applications and functions with a Git source, and the
+  # console's Images page. Empty url disables them; image deployments still
+  # work. A url turns image builds on even with applications.enabled false, and
+  # relaxes Pod Security in workspaceNamespace (see build below).
   registry:
     # Repository prefix the build pushes to, e.g. registry.example.com/kionga-apps.
     url: ""
@@ -420,6 +423,9 @@ applications:
     # Rootless BuildKit, pinned by digest.
     image: moby/buildkit:v0.34.1-rootless@sha256:f68752a5a94acfcdad2d07867b7075601a421638e17fc5f28efc1c814d0c4f89
     timeoutSeconds: 1800
+    # How many builds of the Images page run at a time, 1 to 20. Others wait.
+    # Builds of applications and functions are not counted.
+    maxConcurrentImageBuilds: 2
     resources:
       requests: {cpu: 500m, memory: 1Gi}
       limits: {cpu: "2", memory: 4Gi}
