@@ -21,7 +21,7 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [kionga.dev]
     resources: [kiongaimagebuilds/status]
-    verbs: [get, update, patch]
+    verbs: [update]
   - apiGroups: [networking.k8s.io]
     resources: [ingresses]
     verbs: [get, list, watch, create, update, patch, delete]

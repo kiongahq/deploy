@@ -349,11 +349,11 @@ def test_image_build_rbac_is_least_privilege(tmp_path):
     operator = find(docs, "Role", "kionga-operator", "kionga-workloads")
     # Only the gateway starts, cancels and deletes builds.
     assert verbs(operator, "kiongaimagebuilds") == {"get", "list", "watch"}
-    assert verbs(operator, "kiongaimagebuilds/status") == {"get", "update", "patch"}
+    assert verbs(operator, "kiongaimagebuilds/status") == {"update"}
     assert verbs(operator, "kiongaimagebuilds/finalizers") == {"update"}
     assert {"get", "create"} <= verbs(operator, "configmaps") and {"get", "list", "create", "delete"} <= verbs(operator, "jobs")
     gateway = find(docs, "Role", "kionga-discovery", "kionga-workloads")
-    assert verbs(gateway, "kiongaimagebuilds") == {"get", "list", "create", "patch", "delete"}
+    assert verbs(gateway, "kiongaimagebuilds") == {"list", "create", "patch", "delete"}
     assert not verbs(gateway, "kiongaimagebuilds/status"), "the operator alone says how a build ended"
     assert not verbs(gateway, "jobs"), "the gateway never runs a build itself"
     assert {"list", "watch"} <= verbs(find(docs, "Role", "kionga-leader"), "kiongaimagebuilds"), "the cache lists it in the control namespace"
@@ -486,6 +486,31 @@ def test_preflight_requires_kionga_crds_when_the_chart_does_not_install_them(tmp
                         "monitoring.coreos.com/v1/ServiceMonitor", crds={"install": False},
                         preflight={"enabled": True, "enforceOffline": True})
     assert result.returncode != 0 and "kionga.dev/v1alpha1/KiongaAgent" in result.stderr and "config/crd" in result.stderr
+
+
+@pytest.mark.parametrize("registry,served,needed", [("", False, False), ("registry.example.com/apps", False, True), ("registry.example.com/apps", True, False)])
+def test_preflight_requires_the_image_build_crd_only_where_images_are_built(tmp_path, registry, served, needed):
+    kinds = ["KiongaAgent", "KiongaWorkspace", "KiongaModelPromotion", "KiongaTool", "KiongaConnection", "KiongaApplication",
+             "KiongaFunction", "KiongaModelDeployment"] + ["KiongaImageBuild"] * served
+    versions = [f"kionga.dev/v1alpha1/{kind}" for kind in kinds] + ["external-secrets.io/v1/ExternalSecret", "monitoring.coreos.com/v1/ServiceMonitor"]
+    result = render_raw(tmp_path, *[arg for version in versions for arg in ("--api-versions", version)], crds={"install": False},
+                        applications={"registry": {"url": registry}}, preflight={"enabled": True, "enforceOffline": True})
+    assert (result.returncode != 0) == needed, result.stderr
+    assert ("kionga.dev/v1alpha1/KiongaImageBuild" in result.stderr) == needed
+
+
+def test_the_deploy_script_asks_for_the_image_build_crd_only_where_images_are_built(tmp_path):
+    """Runs the script with stand-ins for helm and kubectl; no cluster is touched."""
+    (tmp_path / "values.yaml").write_text("{}")
+    for name, body in {"helm": 'case "$1" in template) printf "%s\\n" "$RENDERED";; esac', "kubectl": 'echo "$@" >> "$ASKED"'}.items():
+        (tmp_path / name).write_text(f"#!/bin/bash\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    for rendered, needed in (("kind: Deployment", False), ('- {name: KIONGA_BUILD_REGISTRY, value: "r"}', True)):
+        asked = tmp_path / f"asked-{needed}"
+        subprocess.run(["bash", str(ROOT / "scripts/deploy-kubernetes.sh"), "c", "n", str(tmp_path / "values.yaml")], check=True, capture_output=True,
+                       env={"PATH": f"{tmp_path}:/usr/bin:/bin", "RENDERED": rendered, "ASKED": str(asked)})
+        assert "kiongaagents.kionga.dev" in asked.read_text()
+        assert ("kiongaimagebuilds.kionga.dev" in asked.read_text()) == needed
 
 
 def test_preflight_can_be_turned_off(tmp_path):

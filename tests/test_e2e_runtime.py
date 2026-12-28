@@ -204,6 +204,28 @@ def test_built_image_never_accepts_a_build_without_a_digest(build, words):
         e2e.built_image(build)
 
 
+class BuildPods:
+    """kubectl for the images step: what the container of the slow build does."""
+    context = "c"
+
+    def __init__(self, gateway, before=("waiting", "running"), after=("running", None)):
+        self.gateway, self.before, self.after = gateway, list(before), list(after)
+
+    def get(self, kind, name, namespace=None):
+        assert (kind, name) == ("kiongaimagebuild", "b2")
+        return {"status": {"jobName": "b2-job"}}
+
+    def run(self, *args, **_):
+        assert args == ("get", "pods", "-l", "job-name=b2-job", "-o", "json")
+        states = self.after if any(path.endswith("/cancel") for _, path, _ in self.gateway.calls) else self.before
+        state = states.pop(0) if len(states) > 1 else states[0]
+        return json.dumps({"items": [{"metadata": {"name": "b2-pod"}, "status": {"containerStatuses": [{"state": {state: {}}}]}}] if state else []})
+
+
+def run_images_step(gateway, **pods):
+    return e2e.Runner(lane_settings(), BuildPods(gateway, **pods), BuiltPage())._images(gateway)
+
+
 class ImagesGateway:
     """The gateway routes the images step uses."""
 
@@ -247,7 +269,7 @@ class BuiltPage:
 
 def test_images_step_runs_the_built_digest_as_application_and_pipeline_step():
     gateway = ImagesGateway()
-    detail = e2e.Runner(lane_settings(), None, BuiltPage())._images(gateway)
+    detail = run_images_step(gateway)
     assert gateway.image in detail
     assert [path for method, path, _ in gateway.calls if method == "DELETE"] == ["/api/v1/images/i1", "/api/v1/images/i2"]
     assert gateway.slow == ["cancelled"]
@@ -275,7 +297,19 @@ def test_images_step_fails_when_an_image_in_use_can_be_deleted():
 ])
 def test_images_step_fails_when_a_running_build_is_not_cancelled(change, words):
     with pytest.raises(e2e.StepFailed, match=words):
-        e2e.Runner(lane_settings(), None, BuiltPage())._images(ImagesGateway(**change))
+        run_images_step(ImagesGateway(**change))
+
+
+@pytest.mark.parametrize("pods,words", [
+    ({"before": ("waiting",)}, "waiting for the container of .*/b2 to run"),
+    ({"after": ("running",)}, "waiting for the container of .*/b2 to stop"),
+])
+def test_images_step_fails_when_the_cancelled_build_never_ran_or_goes_on(pods, words):
+    gateway = ImagesGateway()
+    with pytest.raises(e2e.StepFailed, match=words):
+        run_images_step(gateway, **pods)
+    assert ("DELETE", "/api/v1/images/i2", None) not in gateway.calls
+    assert any(path.endswith("/cancel") for _, path, _ in gateway.calls) == ("after" in pods)
 
 
 def test_lane_registry_is_reachable_by_builds_and_nodes_and_holds_no_real_credential():

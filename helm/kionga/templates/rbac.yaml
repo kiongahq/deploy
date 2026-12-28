@@ -17,7 +17,7 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [kionga.dev]
     resources: [kiongaimagebuilds/status]
-    verbs: [get, update, patch]
+    verbs: [update]
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch, create, update, patch, delete]
@@ -112,7 +112,7 @@ rules:
   # no update; patch marks a build as cancelled.
   - apiGroups: [kionga.dev]
     resources: [kiongaimagebuilds]
-    verbs: [get, list, create, patch, delete]
+    verbs: [list, create, patch, delete]
   # Workload readiness for the applications API.
   - apiGroups: [apps]
     resources: [deployments]

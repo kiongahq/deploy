@@ -22,8 +22,12 @@ preflight.enforceOffline is set, in which case the API groups come from
 {{- end }}
 {{- $required := list }}
 {{- if not .Values.crds.install }}
-{{- range $kind := list "KiongaAgent" "KiongaWorkspace" "KiongaModelPromotion" "KiongaTool" "KiongaConnection" "KiongaApplication" "KiongaFunction" "KiongaModelDeployment" "KiongaImageBuild" }}
+{{- range $kind := list "KiongaAgent" "KiongaWorkspace" "KiongaModelPromotion" "KiongaTool" "KiongaConnection" "KiongaApplication" "KiongaFunction" "KiongaModelDeployment" }}
 {{- $required = append $required (list (printf "kionga.dev/v1alpha1/%s" $kind) "crds.install=false" "apply config/crd first (kubectl apply -f config/crd)") }}
+{{- end }}
+{{- /* Without a registry nothing builds, and the operator runs without this one. */}}
+{{- if .Values.applications.registry.url }}
+{{- $required = append $required (list "kionga.dev/v1alpha1/KiongaImageBuild" "crds.install=false with applications.registry.url" "apply config/crd first (kubectl apply -f config/crd)") }}
 {{- end }}
 {{- end }}
 {{- if .Values.keda.enabled }}

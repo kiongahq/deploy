@@ -23,9 +23,13 @@ rendered="$(helm template kionga "$root/helm/kionga" --namespace "$namespace" "$
 # The chart installs Kionga's CRDs unless crds.install=false; then they must exist.
 if [[ "$rendered" != *'kind: CustomResourceDefinition'* ]]; then
   for crd in kiongaagents kiongaworkspaces kiongamodelpromotions kiongatools kiongaconnections \
-    kiongaapplications kiongafunctions kiongamodeldeployments kiongaimagebuilds; do
+    kiongaapplications kiongafunctions kiongamodeldeployments; do
     kubectl --context "$context" get crd "$crd.kionga.dev" >/dev/null
   done
+  # Only an install that builds images needs this one.
+  if [[ "$rendered" == *'name: KIONGA_BUILD_REGISTRY,'* ]]; then
+    kubectl --context "$context" get crd kiongaimagebuilds.kionga.dev >/dev/null
+  fi
 fi
 if [[ "$rendered" == *'kind: ExternalSecret'* ]]; then
   kubectl --context "$context" get crd externalsecrets.external-secrets.io >/dev/null

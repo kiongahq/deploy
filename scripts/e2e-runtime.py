@@ -1162,11 +1162,20 @@ class Runner:
                 raise StepFailed(f"image build is {item['status']}, not {want}: {item.get('message') or 'no message'}")
             return item
 
-        reached("running")
+        def building() -> list[str]:
+            """The build's pods in which a container runs."""
+            pods = json.loads(self.kube.run("get", "pods", "-l", f"job-name={job}", "-o", "json"))["items"]
+            return [pod["metadata"]["name"] for pod in pods
+                    if any("running" in (c.get("state") or {}) for c in (pod.get("status") or {}).get("containerStatuses") or [])]
+
+        # "running" only says that the Job exists. The build must do work before
+        # the cancel, and nothing may do any after it.
+        job = self.kube.get("kiongaimagebuild", reached("running")["id"])["status"]["jobName"]
+        poll(building, self.s.timeout, 2, what=f"the container of {build} to run")
         api("POST", f"{build}/cancel")
         reached("cancelled")
+        poll(lambda: not building(), self.s.timeout, 2, what=f"the container of {build} to stop")
         api("DELETE", path)
-
 
     # OpenBao secret steps -----------------------------------------------------
 

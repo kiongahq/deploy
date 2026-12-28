@@ -454,7 +454,8 @@ for crd in $(kubectl get crd -o name | grep '\.kionga\.dev$'); do
 done
 ```
 
-Or set `crds.install=false` and keep applying them yourself.
+Or set `crds.install=false` and keep applying them yourself. Installs that build
+images (`applications.registry.url`) then also need `kiongaimagebuilds.kionga.dev`.
 
 ### Managed operations
 
