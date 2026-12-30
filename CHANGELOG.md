@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.4](https://github.com/kiongahq/deploy/compare/v0.2.3...v0.2.4) (2026-12-30)
+
+
+### Features
+
+* **crd:** refuse a query in the Git address of an image build, and check it in the cluster ([99b03ab](https://github.com/kiongahq/deploy/commit/99b03ab6db514e168aff408c4f7faa10d84e12f8))
+* **helm:** install image builds with the build registry ([74e7fed](https://github.com/kiongahq/deploy/commit/74e7fedf929a29ed9037232def649630cb5363c4))
+* install image builds with the chart ([13f5ecf](https://github.com/kiongahq/deploy/commit/13f5ecf4b7bbbd2136a6c2fd35f7317c33ff7114))
+
+
+### Fixes
+
+* **compose:** verify a new training run through its first prediction ([d027cc1](https://github.com/kiongahq/deploy/commit/d027cc1cea62b4f31d79c4e3d53d9dac11c4f7b0))
+* **helm:** isolate pipeline jobs and limit gateway permissions ([2919cff](https://github.com/kiongahq/deploy/commit/2919cff33544939c4b0262dd46c6b97936672790))
+* **helm:** need the image build definition only where images are built ([4ab6b97](https://github.com/kiongahq/deploy/commit/4ab6b971a0640467b2e7179f60f1618f21bdcbd1))
+* **mlflow:** align tracking and serving on 3.18.0 and verify image pins ([712bb2e](https://github.com/kiongahq/deploy/commit/712bb2edaa50b62e8d5b02cf3903671d56363706))
+* **release:** follow the rewritten history in release notes and the secret scan ([e51a99d](https://github.com/kiongahq/deploy/commit/e51a99d0051b7f557ba2b828e02d732307dffdf1))
+* **release:** follow the rewritten history in release notes and the secret scan ([bfd2735](https://github.com/kiongahq/deploy/commit/bfd273518a07a594c881e5e1b199d63614a4fd75))
+
 ## [0.2.3](https://github.com/kiongahq/deploy/compare/v0.2.2...v0.2.3) (2026-12-15)
 
 
