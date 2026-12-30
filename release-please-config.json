@@ -66,5 +66,6 @@
       ]
     }
   },
-  "bootstrap-sha": "d97a0157adf8bf196d61f1513f6f1e65c1877276"
+  "bootstrap-sha": "d97a0157adf8bf196d61f1513f6f1e65c1877276",
+  "last-release-sha": "32c4a2119dbd4a700c84b72dd3a8c4f1073bd689"
 }
