@@ -26,6 +26,10 @@ if [[ "$rendered" != *'kind: CustomResourceDefinition'* ]]; then
     kiongaapplications kiongafunctions kiongamodeldeployments; do
     kubectl --context "$context" get crd "$crd.kionga.dev" >/dev/null
   done
+  # Only an install that builds images needs this one.
+  if [[ "$rendered" == *'name: KIONGA_BUILD_REGISTRY,'* ]]; then
+    kubectl --context "$context" get crd kiongaimagebuilds.kionga.dev >/dev/null
+  fi
 fi
 if [[ "$rendered" == *'kind: ExternalSecret'* ]]; then
   kubectl --context "$context" get crd externalsecrets.external-secrets.io >/dev/null

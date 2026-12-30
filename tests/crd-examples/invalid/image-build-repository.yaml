@@ -1,0 +1,5 @@
+# A repository cannot add options to the push address.
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: repository, namespace: default}
+spec: {repository: "x,push=false", inlineDockerfile: "FROM scratch"}

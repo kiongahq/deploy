@@ -60,3 +60,24 @@ spec:
   graphModule: agents.support:build
   replicas: {min: 1, max: 3}
   scaling: {metric: requests, target: 10}
+---
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: trainer-0123456789, namespace: default}
+spec:
+  repository: prj-1.trainer
+  inlineDockerfile: |
+    FROM python:3.12-slim
+    ARG SKLEARN
+    RUN pip install --no-cache-dir "scikit-learn==$SKLEARN"
+    USER 65534
+  buildArgs:
+    - {name: SKLEARN, value: 1.7.2}
+---
+apiVersion: kionga.dev/v1alpha1
+kind: KiongaImageBuild
+metadata: {name: private-0123456789, namespace: default}
+spec:
+  repository: prj-1.private
+  source: {git: "https://github.com/example/private.git", ref: main, contextDir: train, dockerfile: Dockerfile}
+  gitSecretRef: {name: github-read}

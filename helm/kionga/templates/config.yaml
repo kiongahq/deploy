@@ -30,7 +30,7 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
   labels:
-    {{- if and .Values.applications.enabled .Values.applications.registry.url }}
+    {{- if .Values.applications.registry.url }}
     # Rootless BuildKit build Jobs need unconfined seccomp and AppArmor, which
     # every stricter Pod Security level refuses. Violations of restricted are
     # still warned and audited, and the operator sets restricted-compatible

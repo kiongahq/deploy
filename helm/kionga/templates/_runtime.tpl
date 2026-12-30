@@ -17,14 +17,19 @@ variable; the gateway answers 409 not_configured for a disabled feature.
 - {name: KIONGA_APPLICATIONS_INGRESS_ANNOTATIONS, value: {{ $apps.ingressAnnotations | toJson | quote }}}
 # visibility=sso hosts go through the gateway, which signs the caller in.
 - {name: KIONGA_SSO_UPSTREAM, value: {{ printf "%s-gateway.%s.svc.cluster.local:8080" .Release.Name .Release.Namespace | quote }}}
+{{- end }}
+{{- /* Applications, functions and image builds share these, so they follow the
+registry, not applications.enabled. */}}
+{{- if or $apps.enabled $apps.registry.url }}
 - {name: KIONGA_BUILDKIT_IMAGE, value: {{ $apps.build.image | quote }}}
+{{- end }}
 {{- if $apps.registry.url }}
 - {name: KIONGA_BUILD_REGISTRY, value: {{ $apps.registry.url | quote }}}
 - {name: KIONGA_BUILD_PUSH_SECRET, value: {{ $apps.registry.pushSecretName | quote }}}
 - {name: KIONGA_BUILD_REGISTRY_INSECURE, value: {{ $apps.registry.insecure | toString | quote }}}
 - {name: KIONGA_BUILD_TIMEOUT_SECONDS, value: {{ $apps.build.timeoutSeconds | toString | quote }}}
 - {name: KIONGA_BUILD_RESOURCES, value: {{ $apps.build.resources | toJson | quote }}}
-{{- end }}
+- {name: KIONGA_IMAGE_BUILD_CONCURRENCY, value: {{ $apps.build.maxConcurrentImageBuilds | toString | quote }}}
 {{- end }}
 - {name: KIONGA_FUNCTIONS_ENABLED, value: {{ $v.functions.enabled | toString | quote }}}
 {{- if $v.functions.enabled }}

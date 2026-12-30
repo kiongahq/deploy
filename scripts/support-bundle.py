@@ -87,7 +87,7 @@ def default_runner(argv: list[str]) -> subprocess.CompletedProcess:
 
 
 KIONGA_KINDS = ["kiongaapplications", "kiongafunctions", "kiongamodeldeployments", "kiongaagents", "kiongaworkspaces",
-                "kiongamodelpromotions", "kiongatools", "kiongaconnections"]
+                "kiongamodelpromotions", "kiongatools", "kiongaconnections", "kiongaimagebuilds"]
 WORKLOAD_KINDS = ["deployments", "replicasets", "statefulsets", "jobs", "services", "endpoints", "ingresses", "networkpolicies",
                   "poddisruptionbudgets", "horizontalpodautoscalers", "persistentvolumeclaims", "resourcequotas", "configmaps"]
 ADDON_KINDS = ["scaledobjects.keda.sh", "httpscaledobjects.http.keda.sh", "interceptorroutes.http.keda.sh",
